@@ -209,7 +209,8 @@ async def test_same_session_refine_keeps_old_done_in_event_log(
     await emitter.emit_done()
 
     replay_without_cursor = await _collect(bus, "refine-session")
-    replay_after_old_done = await _collect(bus, "refine-session", old_done_id)
+    first_turn2_id = replay_without_cursor[0][0]
+    replay_after_first = await _collect(bus, "refine-session", first_turn2_id)
 
     assert admission.turn_id == 2
     assert state == {
@@ -217,11 +218,11 @@ async def test_same_session_refine_keeps_old_done_in_event_log(
         "status": "loading",
         "query": "less spicy",
     }
-    assert [(entry_id, event.data) for entry_id, event in replay_without_cursor] == [
-        (old_done_id, {"message": "first turn done"})
-    ]
-    assert [event.type for _, event in replay_after_old_done] == [
+    assert [event.type for _, event in replay_without_cursor] == [
         SearchEventType.STEP_START,
+        SearchEventType.DONE,
+    ]
+    assert [event.type for _, event in replay_after_first] == [
         SearchEventType.DONE,
     ]
 

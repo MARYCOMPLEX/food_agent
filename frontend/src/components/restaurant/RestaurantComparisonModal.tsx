@@ -37,7 +37,7 @@ export function RestaurantComparisonModal({
     },
     ...restaurants.map((shop) => ({
       title: (
-        <Space direction="vertical" size={2} style={{ width: '100%' }}>
+        <Space orientation="vertical" size={2} style={{ width: '100%' }}>
           <Space style={{ width: '100%', justifyContent: 'space-between' }}>
             <Typography.Text strong style={{ fontSize: 15 }}>{shop.name}</Typography.Text>
             {onRemoveRestaurant && (
@@ -82,7 +82,7 @@ export function RestaurantComparisonModal({
       dimension: '推荐招牌 / 亮点',
       ...restaurants.reduce((acc, shop) => {
         acc[shop.id] = shop.pros && shop.pros.length > 0 ? (
-          <Space direction="vertical" size={4}>
+          <Space orientation="vertical" size={4}>
             {shop.pros.map((p, i) => (
               <span key={`pro_${i}`} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
                 <CheckCircleOutlined style={{ color: '#52c41a', marginTop: 3 }} />
@@ -101,7 +101,7 @@ export function RestaurantComparisonModal({
       dimension: '避坑预警 / 劣势',
       ...restaurants.reduce((acc, shop) => {
         acc[shop.id] = shop.cons && shop.cons.length > 0 ? (
-          <Space direction="vertical" size={4}>
+          <Space orientation="vertical" size={4}>
             {shop.cons.map((c, i) => (
               <span key={`con_${i}`} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
                 <WarningOutlined style={{ color: '#faad14', marginTop: 3 }} />
@@ -120,7 +120,7 @@ export function RestaurantComparisonModal({
       dimension: '位置与营业时间',
       ...restaurants.reduce((acc, shop) => {
         acc[shop.id] = (
-          <Space direction="vertical" size={2} style={{ fontSize: 12 }}>
+          <Space orientation="vertical" size={2} style={{ fontSize: 12 }}>
             <div>地址：{shop.address || '请查看大众点评档案'}</div>
             {shop.hours && <div>时间：{shop.hours}</div>}
           </Space>

@@ -22,6 +22,7 @@ import {
   ReloadOutlined,
 } from '@ant-design/icons'
 import { MarkdownContent } from '../../../../shared/markdown/MarkdownContent'
+import { polishAssistantSummary } from '../../../../lib/food-text'
 import { MobileRestaurantCard } from './MobileRestaurantCard'
 import { ManusThoughtCard } from '../../../../components/chat/ManusThoughtCard'
 import type { ChatTurn } from '../../types'
@@ -61,8 +62,11 @@ export function MobileMessageBubble({
 }: MobileMessageBubbleProps) {
   const turnRunning = turn.assistantMessage.isRunning
   const turnPlan = turn.assistantMessage.plan || []
-  const turnSummary = turn.assistantMessage.summary
+  const rawTurnSummary = turn.assistantMessage.summary || ''
   const turnRecs = turn.assistantMessage.recommendations || []
+  const turnSummary = turnRunning
+    ? rawTurnSummary
+    : polishAssistantSummary(rawTurnSummary, turnRecs.length > 0)
   const turnControversies = turn.assistantMessage.controversies || []
   const turnProfiles = turn.assistantMessage.profiles || []
 

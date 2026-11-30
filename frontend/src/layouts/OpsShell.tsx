@@ -1,25 +1,90 @@
-import React, { useState } from 'react'
-import { Outlet, useNavigate, useLocation } from 'react-router-dom'
-import { Layout, Menu, Button, Badge, Space, Typography, Tag, Card, Drawer } from 'antd'
+import React, { useEffect, useState } from 'react'
+import { Outlet, useLocation, useNavigate } from 'react-router-dom'
+import { Badge, Button, Card, Drawer, Layout, Menu, Space, Tag, Typography } from 'antd'
 import {
-  DashboardOutlined,
-  CloudServerOutlined,
-  HistoryOutlined,
-  DatabaseOutlined,
-  SettingOutlined,
   ArrowLeftOutlined,
-  SafetyCertificateOutlined,
-  ControlOutlined,
+  CloudServerOutlined,
+  DashboardOutlined,
+  DatabaseOutlined,
+  HistoryOutlined,
   MenuOutlined,
+  SafetyCertificateOutlined,
+  SettingOutlined,
+  WarningOutlined,
 } from '@ant-design/icons'
 import { storage } from '../shared/utils/storage'
 import { useIsMobile } from '../hooks/useIsMobile'
+import { FoodAgentIcon } from '../components/brand/FoodAgentIcon'
+import { apiGet } from '../api/client'
+
+interface OpsHeaderStats {
+  discoveredTools: number
+  activeTools: number
+  hasChallengeOrDegraded: boolean
+  degradedLabel: string
+}
 
 export function OpsShell() {
   const navigate = useNavigate()
   const location = useLocation()
   const isMobile = useIsMobile(768)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [headerStats, setHeaderStats] = useState<OpsHeaderStats>({
+    discoveredTools: 0,
+    activeTools: 0,
+    hasChallengeOrDegraded: false,
+    degradedLabel: '',
+  })
+
+  useEffect(() => {
+    let cancelled = false
+    apiGet<any>('/v1/platform/ops/mcp-services')
+      .then((res) => {
+        if (cancelled) return
+        const services: any[] = Array.isArray(res?.data)
+          ? res.data
+          : Array.isArray(res)
+            ? res
+            : []
+        let discovered = 0
+        let active = 0
+        const degradedNames: string[] = []
+
+        for (const s of services) {
+          const cnt = Number(
+            s?.registered_tools_count ??
+              s?.tools_count ??
+              (Array.isArray(s?.discovered_tools) ? s.discovered_tools.length : 0),
+          )
+          discovered += cnt
+          if (s?.enabled !== false && (s?.service_online || s?.is_active || s?.live_state === 'ready')) {
+            active += cnt
+          }
+          const isChallenge =
+            s?.account_health === 'challenge_required' ||
+            s?.account_status === 'degraded' ||
+            s?.live_state === 'degraded'
+          if (isChallenge) {
+            degradedNames.push(s?.name || s?.service_id || '外部通道')
+          }
+        }
+
+        setHeaderStats({
+          discoveredTools: discovered,
+          activeTools: active,
+          hasChallengeOrDegraded: degradedNames.length > 0,
+          degradedLabel:
+            degradedNames.length > 0
+              ? `需验证 / 本地缓存降级 (${degradedNames.join('、')})`
+              : '',
+        })
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [location.pathname])
 
   const menuItems = [
     { key: '/ops', label: '系统总览', icon: <DashboardOutlined /> },
@@ -29,12 +94,11 @@ export function OpsShell() {
     { key: '/ops/governance', label: '模型与策略治理', icon: <SettingOutlined /> },
   ]
 
-  // Active key
   const selectedKey = menuItems.some((item) => item.key === location.pathname)
     ? location.pathname
     : location.pathname.startsWith('/ops/services')
-    ? '/ops/services'
-    : '/ops'
+      ? '/ops/services'
+      : '/ops'
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
@@ -67,15 +131,24 @@ export function OpsShell() {
                 }}
                 style={{ padding: '0 4px' }}
               />
-              <ControlOutlined style={{ fontSize: 16, color: '#1677ff' }} />
+              <FoodAgentIcon size="sm" variant="ops" />
               <Typography.Text strong style={{ fontSize: 14 }}>
                 运维管控中台
               </Typography.Text>
-              <Tag color="blue" style={{ fontSize: 10, margin: 0 }}>PROD</Tag>
+              <Tag color="blue" style={{ fontSize: 10, margin: 0 }}>
+                PROD
+              </Tag>
             </Space>
 
             <Space size={8} align="center">
-              <Badge status="success" title="ALL SYSTEMS OPERATIONAL" />
+              <Badge
+                status={headerStats.hasChallengeOrDegraded ? 'warning' : 'success'}
+                title={
+                  headerStats.hasChallengeOrDegraded
+                    ? headerStats.degradedLabel
+                    : 'ALL SYSTEMS OPERATIONAL'
+                }
+              />
               <Button
                 type="text"
                 icon={<MenuOutlined style={{ fontSize: 17 }} />}
@@ -97,8 +170,8 @@ export function OpsShell() {
                 返回对话端
               </Button>
 
-              <Space size={8}>
-                <ControlOutlined style={{ fontSize: 18, color: '#1677ff' }} />
+              <Space size={10} align="center">
+                <FoodAgentIcon size="md" variant="ops" />
                 <Typography.Text strong style={{ fontSize: 16 }}>
                   Food Agent 运维管控中台
                 </Typography.Text>
@@ -106,10 +179,21 @@ export function OpsShell() {
               </Space>
             </Space>
 
-            <Space size={16}>
-              <Badge status="success" text="ALL SYSTEMS OPERATIONAL" style={{ fontSize: 12, fontWeight: 500 }} />
+            <Space size={14} align="center">
+              {headerStats.hasChallengeOrDegraded ? (
+                <Tag color="warning" icon={<WarningOutlined />} style={{ margin: 0 }}>
+                  需验证 / 本地缓存降级
+                </Tag>
+              ) : (
+                <Badge
+                  status="success"
+                  text="ALL SYSTEMS OPERATIONAL"
+                  style={{ fontSize: 12, fontWeight: 500 }}
+                />
+              )}
               <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                MCP TOOLS: 14 DISCOVERED / 12 ACTIVE
+                MCP TOOLS: {headerStats.discoveredTools} DISCOVERED / {headerStats.activeTools}{' '}
+                ACTIVE
               </Typography.Text>
             </Space>
           </>
@@ -167,14 +251,14 @@ export function OpsShell() {
       <Drawer
         title={
           <Space align="center">
-            <ControlOutlined style={{ color: '#1677ff' }} />
+            <FoodAgentIcon size="sm" variant="ops" />
             <span>运维管控中台</span>
           </Space>
         }
         placement="left"
         open={drawerOpen}
         onClose={() => setDrawerOpen(false)}
-        width={270}
+        size={270}
         styles={{ body: { padding: '12px 0' } }}
       >
         <Menu
@@ -190,10 +274,12 @@ export function OpsShell() {
 
         <div style={{ padding: 16, marginTop: 16 }}>
           <Card size="small" style={{ background: '#fafafa', fontSize: 11 }}>
-            <Space direction="vertical" size={4}>
+            <Space orientation="vertical" size={4}>
               <Space>
                 <SafetyCertificateOutlined style={{ color: '#52c41a' }} />
-                <Typography.Text strong style={{ fontSize: 11 }}>合规审计状态</Typography.Text>
+                <Typography.Text strong style={{ fontSize: 11 }}>
+                  合规审计状态
+                </Typography.Text>
               </Space>
               <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                 敏感字段脱敏与只读限权已生效。
@@ -212,7 +298,10 @@ export function OpsShell() {
             style={{ borderRight: '1px solid #f0f0f0' }}
           >
             <div style={{ padding: '16px 12px 8px' }}>
-              <Typography.Text type="secondary" style={{ fontSize: 11, textTransform: 'uppercase', paddingLeft: 8 }}>
+              <Typography.Text
+                type="secondary"
+                style={{ fontSize: 11, textTransform: 'uppercase', paddingLeft: 8 }}
+              >
                 管理与观测中心
               </Typography.Text>
             </div>
@@ -227,10 +316,12 @@ export function OpsShell() {
 
             <div style={{ padding: 16, marginTop: 24 }}>
               <Card size="small" style={{ background: '#fafafa', fontSize: 11 }}>
-                <Space direction="vertical" size={4}>
+                <Space orientation="vertical" size={4}>
                   <Space>
                     <SafetyCertificateOutlined style={{ color: '#52c41a' }} />
-                    <Typography.Text strong style={{ fontSize: 11 }}>合规审计状态</Typography.Text>
+                    <Typography.Text strong style={{ fontSize: 11 }}>
+                      合规审计状态
+                    </Typography.Text>
                   </Space>
                   <Typography.Text type="secondary" style={{ fontSize: 11 }}>
                     敏感字段脱敏与只读限权已生效。
@@ -242,7 +333,13 @@ export function OpsShell() {
         )}
 
         {/* Content Body */}
-        <Layout.Content style={{ padding: isMobile ? '12px 10px' : '24px', background: '#f5f5f5', overflowY: 'auto' }}>
+        <Layout.Content
+          style={{
+            padding: isMobile ? '12px 10px' : '24px',
+            background: '#f5f5f5',
+            overflowY: 'auto',
+          }}
+        >
           <div style={{ maxWidth: 1200, margin: '0 auto' }}>
             <Outlet />
           </div>

@@ -33,7 +33,7 @@ _TELEMETRY_PATHS: frozenset[str] = frozenset()
 # Ignore local virtual-environment/build trees.  Qualification scans source
 # files only; third-party packages may contain illustrative SQL strings that
 # are not runtime schema authority and would otherwise create false findings.
-_SKIP_PARTS = frozenset({".venv", ".venv-win", ".venv-auth", "__pycache__", "alembic"})
+_SKIP_PARTS = frozenset({".venv", ".venv-win", ".venv-auth", "__pycache__", "alembic", "bin"})
 
 
 @dataclass(frozen=True)

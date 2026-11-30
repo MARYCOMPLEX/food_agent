@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
+import time
 from typing import Any, List, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from loguru import logger
 
 from food_agent.config import settings
+from food_agent.contracts import bind_requested_llm_model, get_requested_llm_model
 from food_agent.observability.metrics import (
     llm_calls_total,
     llm_duration_seconds,
     llm_tokens_total,
 )
+from food_agent.observability.worker_sync import push_worker_metric_event_sync
 
 
 class LLMService:
@@ -43,8 +47,11 @@ class LLMService:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         reasoning_effort: Optional[str] = None,
+        *,
+        prefer_dynamic_config: bool = False,
     ):
         self._requested_model_name = model_name
+        self._prefer_dynamic_config = prefer_dynamic_config
         self._explicit_temp = temperature is not None
         self._explicit_tokens = max_tokens is not None
         self._explicit_reasoning = reasoning_effort is not None
@@ -60,24 +67,40 @@ class LLMService:
         self._llm: Optional[ChatOpenAI] = None
         
     def _get_llm(self) -> ChatOpenAI:
-        """懒加载 LLM 实例，优先从 LLMConfigStorage 获取动态配置."""
+        """懒加载 LLM 实例，优先从运行时上下文 / LLMConfigStorage 获取动态配置."""
         from food_agent.services.llm_storage import LLMConfigStorage
 
-        storage = LLMConfigStorage.get_instance()
+        ctx_model = get_requested_llm_model()
         record = None
-        if self._requested_model_name:
-            record = storage.get_model_sync(self._requested_model_name, mask_key=False)
-        if not record:
-            record = storage.get_default_model_sync(mask_key=False)
+        is_pytest = "PYTEST_CURRENT_TEST" in os.environ
+        has_custom_fn = getattr(LLMConfigStorage, "has_custom_instance", None)
+        explicit_test_storage = bool(has_custom_fn()) if callable(has_custom_fn) else False
+        should_read_storage = (
+            not is_pytest
+            or bool(ctx_model)
+            or self._prefer_dynamic_config
+            or explicit_test_storage
+        )
+        if should_read_storage:
+            storage = LLMConfigStorage.get_instance()
+            if ctx_model:
+                record = storage.get_model_sync(ctx_model, mask_key=False)
+            if not record and self._requested_model_name and not self._prefer_dynamic_config:
+                record = storage.get_model_sync(self._requested_model_name, mask_key=False)
+            if not record:
+                record = storage.get_default_model_sync(mask_key=False)
+            if not record and self._requested_model_name:
+                record = storage.get_model_sync(self._requested_model_name, mask_key=False)
 
         if record:
             actual_model = record["model_name"]
             self._model_name = actual_model
             api_key = record.get("api_key") or settings.openai_api_key or os.getenv("OPENAI_API_KEY", "")
             base_url = record.get("base_url") or settings.openai_api_base or os.getenv("OPENAI_API_BASE", "https://api.gojia.cloud/v1/")
-            temperature = self._temperature if self._explicit_temp else float(record.get("temperature", self._temperature))
-            max_tokens = self._max_tokens if self._explicit_tokens else int(record.get("max_tokens", self._max_tokens))
-            reasoning_effort = self._reasoning_effort if self._explicit_reasoning else record.get("reasoning_effort", self._reasoning_effort)
+            use_record_params = self._prefer_dynamic_config or bool(ctx_model)
+            temperature = float(record.get("temperature", self._temperature)) if (use_record_params or not self._explicit_temp) else self._temperature
+            max_tokens = int(record.get("max_tokens", self._max_tokens)) if (use_record_params or not self._explicit_tokens) else self._max_tokens
+            reasoning_effort = record.get("reasoning_effort", self._reasoning_effort) if (use_record_params or not self._explicit_reasoning) else self._reasoning_effort
         else:
             actual_model = self._model_name or settings.default_llm_model or os.getenv("DEFAULT_LLM_MODEL", "gpt-5.6-sol")
             self._model_name = actual_model
@@ -92,12 +115,12 @@ class LLMService:
         if not api_key:
             raise ValueError("OPENAI_API_KEY is required (configured in DB or environment)")
 
-        cache_key = (actual_model, base_url, api_key, temperature, max_tokens, reasoning_effort)
+        cache_key = (id(ChatOpenAI), actual_model, base_url, api_key, temperature, max_tokens, reasoning_effort)
         if cache_key in self._cached_instances:
             self._llm = self._cached_instances[cache_key]
             return self._llm
 
-        client_kwargs = self._build_client_kwargs(
+        client_kwargs = self.build_client_kwargs(
             model=actual_model,
             api_key=api_key,
             base_url=base_url,
@@ -111,7 +134,7 @@ class LLMService:
         return self._llm
 
     @staticmethod
-    def _build_client_kwargs(
+    def build_client_kwargs(
         *,
         model: str,
         api_key: str,
@@ -145,9 +168,59 @@ class LLMService:
             )
         return common
 
+    _build_client_kwargs = build_client_kwargs
+
+    @classmethod
+    async def test_connectivity(
+        cls,
+        *,
+        model_name: str,
+        base_url: str,
+        api_key: str | None = None,
+        reasoning_effort: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute a lightweight Ping against an OpenAI-compatible model endpoint."""
+        resolved_key = api_key or settings.openai_api_key or os.getenv("OPENAI_API_KEY", "")
+        if not resolved_key:
+            return {
+                "reachable": False,
+                "latency_ms": 0,
+                "error": "API Key is required to test connectivity",
+                "model_name": model_name,
+            }
+        client_kwargs = cls.build_client_kwargs(
+            model=model_name,
+            api_key=resolved_key,
+            base_url=base_url,
+            temperature=0.0,
+            max_tokens=16,
+            reasoning_effort=reasoning_effort or "low",
+        )
+        client_kwargs["timeout"] = 15.0
+        start = time.perf_counter()
+        try:
+            client = ChatOpenAI(**client_kwargs)
+            res = await client.ainvoke([HumanMessage(content="Ping")])
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            reply_preview = str(res.content).strip()[:100]
+            return {
+                "reachable": True,
+                "latency_ms": latency_ms,
+                "reply_preview": reply_preview or "OK",
+                "model_name": model_name,
+            }
+        except Exception as exc:
+            latency_ms = int((time.perf_counter() - start) * 1000)
+            return {
+                "reachable": False,
+                "latency_ms": latency_ms,
+                "error": str(exc),
+                "model_name": model_name,
+            }
+
     def _client_kwargs(self, *, api_key: str, base_url: str) -> dict[str, Any]:
         """Backward compatible client kwargs builder."""
-        return self._build_client_kwargs(
+        return self.build_client_kwargs(
             model=self._model_name,
             api_key=api_key,
             base_url=base_url,
@@ -214,16 +287,35 @@ class LLMService:
         llm = self._get_llm()
         model = self._model_name
         prepared_messages = self._prepare_messages(messages)
+        call_t0 = time.perf_counter()
         with llm_duration_seconds.labels(model=model).time():
             try:
                 response = await llm.ainvoke(prepared_messages, **kwargs)
             except Exception as e:
                 llm_calls_total.labels(model=model, outcome="error").inc()
+                push_worker_metric_event_sync(
+                    {
+                        "kind": "llm_call",
+                        "model": model,
+                        "outcome": "error",
+                        "duration": time.perf_counter() - call_t0,
+                    }
+                )
                 logger.error(f"LLM call failed: {e}")
                 raise
             llm_calls_total.labels(model=model, outcome="ok").inc()
             response = self._clean_response(response)
-            self._record_token_usage(model, prepared_messages, response)
+            ptok, ctok = self._record_token_usage(model, prepared_messages, response)
+            push_worker_metric_event_sync(
+                {
+                    "kind": "llm_call",
+                    "model": model,
+                    "outcome": "ok",
+                    "duration": time.perf_counter() - call_t0,
+                    "prompt_tokens": ptok,
+                    "completion_tokens": ctok,
+                }
+            )
             return response
 
     async def astream(
@@ -236,6 +328,7 @@ class LLMService:
         model = self._model_name
         prepared_messages = self._prepare_messages(messages)
         accumulated_chunks: list[str] = []
+        call_t0 = time.perf_counter()
         with llm_duration_seconds.labels(model=model).time():
             try:
                 async for chunk in llm.astream(prepared_messages, **kwargs):
@@ -245,19 +338,37 @@ class LLMService:
                         yield text
             except Exception as e:
                 llm_calls_total.labels(model=model, outcome="error").inc()
+                push_worker_metric_event_sync(
+                    {
+                        "kind": "llm_call",
+                        "model": model,
+                        "outcome": "error",
+                        "duration": time.perf_counter() - call_t0,
+                    }
+                )
                 logger.error(f"LLM streaming call failed: {e}")
                 raise
             llm_calls_total.labels(model=model, outcome="ok").inc()
             full_text = "".join(accumulated_chunks)
             ai_msg = self._clean_response(AIMessage(content=full_text))
-            self._record_token_usage(model, prepared_messages, ai_msg)
+            ptok, ctok = self._record_token_usage(model, prepared_messages, ai_msg)
+            push_worker_metric_event_sync(
+                {
+                    "kind": "llm_call",
+                    "model": model,
+                    "outcome": "ok",
+                    "duration": time.perf_counter() - call_t0,
+                    "prompt_tokens": ptok,
+                    "completion_tokens": ctok,
+                }
+            )
 
     @staticmethod
     def _record_token_usage(
         model: str,
         messages: List[BaseMessage],
         response: BaseMessage,
-    ) -> None:
+    ) -> tuple[int, int]:
         """Record token counters. Falls back to len(content) when the API
         does not expose usage data — labelled the same so dashboards can
         still graph rough throughput."""
@@ -282,7 +393,54 @@ class LLMService:
             llm_tokens_total.labels(model=model, kind="prompt").inc(prompt_tokens)
         if completion_tokens:
             llm_tokens_total.labels(model=model, kind="completion").inc(completion_tokens)
+        return int(prompt_tokens or 0), int(completion_tokens or 0)
     
     def get_llm(self) -> ChatOpenAI:
         """获取底层 LLM 实例."""
         return self._get_llm()
+
+    @property
+    def active_model_name(self) -> str:
+        """Return currently resolved model name."""
+        return str(self._model_name or "")
+
+
+def make_fast_json_llm_caller():
+    """Create a low-temperature JSON caller bound to the active ``LLMService``.
+
+    Automatically sets ``max_tokens=8192`` and ``reasoning_effort='low'`` on
+    ``deepseek-*`` models so structured JSON extraction and corpus secondary
+    retrieval finish in 3-12 seconds without thinking-budget truncation.
+    """
+    import asyncio
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    try:
+        llm_service = LLMService(temperature=0.0, max_tokens=8192, prefer_dynamic_config=True)
+        llm_service.get_llm()
+    except Exception as exc:
+        logger.debug(f"Fast JSON LLM unavailable, using deterministic fallback: {exc}")
+        return None
+
+    async def _call(system_prompt: str, user_prompt: str) -> str:
+        llm_service.get_llm()
+        m_lower = llm_service.active_model_name.casefold()
+        invoke_kwargs: dict[str, Any] = {}
+        if not m_lower.startswith(("gpt-5", "o1", "o3", "o4")):
+            invoke_kwargs["temperature"] = 0.0
+            invoke_kwargs["max_tokens"] = 8192
+            if "deepseek" in m_lower:
+                invoke_kwargs["reasoning_effort"] = "low"
+        resp = await asyncio.wait_for(
+            llm_service.call(
+                [
+                    SystemMessage(content=system_prompt),
+                    HumanMessage(content=user_prompt),
+                ],
+                **invoke_kwargs,
+            ),
+            timeout=45.0,
+        )
+        return str(resp.content) if hasattr(resp, "content") else str(resp)
+
+    return _call

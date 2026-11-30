@@ -29,13 +29,12 @@ export function App() {
         <ToastProvider>
           <BrowserRouter>
             <Routes>
-              {/* C-End: Unified Chat Workspace */}
-              <Route path="/" element={<UnifiedChatWorkbench />} />
-              <Route path="/chat" element={<UnifiedChatWorkbench />} />
-              <Route path="/chat/:sessionId" element={<UnifiedChatWorkbench />} />
+              {/* C-End: Unified Chat Workspace (single route pattern prevents remount on /chat <-> /chat/:sessionId) */}
+              <Route path="/" element={<Navigate to="/chat" replace />} />
+              <Route path="/chat/:sessionId?" element={<UnifiedChatWorkbench />} />
 
               {/* Compatibility redirects */}
-              <Route path="/app/*" element={<Navigate to="/" replace />} />
+              <Route path="/app/*" element={<Navigate to="/chat" replace />} />
 
               {/* B-End: Internal Ops Console (/ops) */}
               <Route path="/ops" element={<OpsShell />}>

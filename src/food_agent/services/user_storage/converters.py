@@ -9,6 +9,93 @@ from typing import Any
 from .models import Favorite, Restaurant, SearchHistory, User
 
 
+DIANPING_CITY_ID_MAP: dict[str, str] = {
+    "1": "上海",
+    "2": "北京",
+    "3": "杭州",
+    "4": "广州",
+    "5": "南京",
+    "6": "苏州",
+    "7": "深圳",
+    "8": "成都",
+    "9": "重庆",
+    "10": "天津",
+    "11": "宁波",
+    "12": "扬州",
+    "13": "无锡",
+    "14": "福州",
+    "15": "厦门",
+    "16": "武汉",
+    "17": "西安",
+    "18": "长沙",
+    "19": "大连",
+    "21": "青岛",
+    "22": "济南",
+    "23": "海口",
+    "30": "常州",
+    "70": "长春",
+    "79": "哈尔滨",
+    "93": "常熟",
+    "94": "昆山",
+    "101": "太仓",
+    "104": "张家港",
+    "110": "合肥",
+    "160": "郑州",
+    "267": "昆明",
+    "344": "长沙",
+    "345": "三亚",
+    "419": "连云港",
+    "102": "嘉兴",
+    "103": "湖州",
+    "105": "金华",
+    "108": "台州",
+    "873": "湖州",
+}
+
+
+def sanitize_star_rating(value: Any) -> float | None:
+    """Reject internal confidence scores (<= 1.0) so only genuine star ratings (> 1.0) survive."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if numeric > 1.0 else None
+
+
+def normalize_dianping_city(value: Any, *address_hints: Any) -> str | None:
+    """Normalize Dianping numeric cityId or 'XX市' strings into canonical Chinese city names."""
+    if value is not None and not isinstance(value, bool):
+        raw = str(value).strip()
+        if raw in DIANPING_CITY_ID_MAP:
+            return DIANPING_CITY_ID_MAP[raw]
+        if raw and not raw.isdigit():
+            if len(raw) > 2 and raw.endswith("市"):
+                return raw[:-1]
+            return raw
+
+    hint_blob = " ".join(str(h) for h in address_hints if h and not isinstance(h, bool)).strip()
+    if hint_blob:
+        for city_name, markers in (
+            (
+                "苏州",
+                (
+                    "苏州市", "虎丘区", "姑苏区", "苏州工业园区", "工业园区", "苏州园区",
+                    "吴中区", "相城区", "吴江区", "狮山", "观前街", "平江路", "十全街",
+                    "山塘街", "月泊湾", "枫桥", "浒关", "娄葑", "阳澄湖", "独墅湖", "金鸡湖",
+                ),
+            ),
+            ("成都", ("成都市", "春熙路", "宽窄巷子", "奎星楼", "文殊院", "锦江区", "武侯区", "青羊区")),
+            ("连云港", ("连云港", "连岛", "嘉瑞宝", "羊山岛", "盐河路", "栖霞路", "墟沟")),
+            ("上海", ("上海市", "黄浦区", "静安区", "徐汇区", "浦东新区")),
+            ("青岛", ("青岛市", "市南区", "市北区", "崂山区", "栈桥", "五四广场")),
+        ):
+            if any(m in hint_blob for m in markers):
+                return city_name
+    return None
+
+
 def _parse_jsonb(value: Any, default: Any = None):
     """Parse a JSONB field that might be a string or already parsed."""
     if default is None:
@@ -103,12 +190,18 @@ class ConverterMixin:
                 "chnName": row.get("alias") or row["name"],
                 "address": row.get("address"),
                 "location": row.get("location"),
-                "city": row.get("city"),
+                "city": normalize_dianping_city(
+                    row.get("city"),
+                    row.get("address"),
+                    row.get("location"),
+                    row.get("region"),
+                    row.get("district"),
+                ),
                 "district": row.get("district"),
                 "region": row.get("region"),
                 "businessArea": row.get("business_area"),
                 "tel": row.get("tel"),
-                "rating": row.get("rating"),
+                "rating": sanitize_star_rating(row.get("rating")),
                 "cost": row.get("cost"),
                 "openTime": row.get("open_time"),
                 "trustScore": round(trust_score, 1) if trust_score else None,
@@ -175,12 +268,18 @@ class ConverterMixin:
             alias=row.get("alias"),
             tel=row.get("tel"),
             address=row.get("address"),
-            city=row.get("city"),
+            city=normalize_dianping_city(
+                row.get("city"),
+                row.get("address"),
+                row.get("location"),
+                row.get("region"),
+                row.get("district"),
+            ),
             district=row.get("district"),
             region=row.get("region"),
             business_area=row.get("business_area"),
             location=row.get("location"),
-            rating=row.get("rating"),
+            rating=sanitize_star_rating(row.get("rating")),
             cost=row.get("cost"),
             open_time=row.get("open_time"),
             trust_score=row.get("trust_score"),

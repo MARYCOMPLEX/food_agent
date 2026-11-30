@@ -63,7 +63,12 @@ class AccountServiceClientPort(Protocol):
     ) -> RemoteLoginFlowProjection: ...
 
     async def account(
-        self, *, platform: PlatformChannel, account_ref: str, tenant_ref: str
+        self,
+        *,
+        platform: PlatformChannel,
+        account_ref: str,
+        tenant_ref: str,
+        verify: bool = False,
     ) -> RemoteAccountProjection: ...
 
     async def start_login(
@@ -363,13 +368,21 @@ class HttpAccountServiceClient:
         )
 
     async def account(
-        self, *, platform: PlatformChannel, account_ref: str, tenant_ref: str
+        self,
+        *,
+        platform: PlatformChannel,
+        account_ref: str,
+        tenant_ref: str,
+        verify: bool = False,
     ) -> RemoteAccountProjection:
         self._check_channel(platform)
+        params: dict[str, str] = {"tenant_ref": tenant_ref}
+        if verify:
+            params["verify"] = "true"
         body = await self._request(
             "GET",
             f"/v1/accounts/{platform.value}/{account_ref}",
-            params={"tenant_ref": tenant_ref},
+            params=params,
             capability="account.read",
         )
         return RemoteAccountProjection.model_validate(
@@ -487,6 +500,17 @@ class HttpAccountServiceClient:
         )
         return sanitize_remote_payload(_data(body))
 
+    async def fetch_binary(
+        self,
+        path: str,
+        default_content_type: str = "image/png",
+    ) -> tuple[bytes, int, str]:
+        """Fetch raw binary presentation bytes from the upstream HTTP account service."""
+        headers = await self._headers()
+        resp = await self._client.get(path, headers=headers)
+        media_type = resp.headers.get("content-type", default_content_type)
+        return resp.content, resp.status_code, media_type
+
     async def aclose(self) -> None:
         if self._closed:
             return
@@ -523,6 +547,20 @@ class McpAccountServiceClient:
     @property
     def tools(self) -> Mapping[str, McpToolDescriptor]:
         return dict(self._tools)
+
+    @property
+    def is_initialized(self) -> bool:
+        return self._initialized
+
+    async def rpc_call(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
+        """Execute an MCP JSON-RPC call, initializing the session first if needed."""
+        if not self._initialized and method != "initialize":
+            await self.initialize()
+        return await self._rpc(method, params)
 
     async def _rpc(self, method: str, params: Mapping[str, Any] | None = None) -> Mapping[str, Any]:
         if self._closed:

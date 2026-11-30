@@ -18,6 +18,65 @@ from typing import Any, Dict, List, Optional
 from .enums_and_models import WanghongScore
 
 
+_DIANPING_CITY_ID_MAP: Dict[str, str] = {
+    "1": "上海",
+    "2": "北京",
+    "3": "杭州",
+    "4": "广州",
+    "5": "南京",
+    "6": "苏州",
+    "7": "深圳",
+    "8": "成都",
+    "9": "重庆",
+    "10": "天津",
+    "11": "宁波",
+    "12": "扬州",
+    "13": "无锡",
+    "14": "福州",
+    "15": "厦门",
+    "16": "武汉",
+    "17": "西安",
+    "18": "长沙",
+    "19": "大连",
+    "21": "青岛",
+    "22": "济南",
+    "23": "海口",
+    "30": "常州",
+    "70": "长春",
+    "79": "哈尔滨",
+    "93": "常熟",
+    "94": "昆山",
+    "101": "太仓",
+    "104": "张家港",
+    "110": "合肥",
+    "160": "郑州",
+    "267": "昆明",
+    "344": "长沙",
+    "345": "三亚",
+    "419": "连云港",
+    "102": "嘉兴",
+    "103": "湖州",
+    "105": "金华",
+    "108": "台州",
+    "873": "湖州",
+}
+
+
+def _normalize_city_field(value: Any) -> Optional[str]:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw in _DIANPING_CITY_ID_MAP:
+        return _DIANPING_CITY_ID_MAP[raw]
+    if raw.isdigit():
+        return None
+    if len(raw) > 2 and raw.endswith("市"):
+        return raw[:-1]
+    return raw
+
+
 @dataclass
 class XHSNote:
     """小红书笔记信息."""
@@ -137,6 +196,9 @@ class RestaurantRecommendation:
     features: List[str] = field(default_factory=list)
     source_notes: List[str] = field(default_factory=list)
     confidence: float = 0.5
+    score: Optional[float] = None
+    rating: Optional[float] = None
+    average_price: Optional[float | int | str] = None
     wanghong_analysis: Optional[WanghongAnalysis] = None
     is_recommended: bool = True
     filter_reason: Optional[str] = None
@@ -152,24 +214,81 @@ class RestaurantRecommendation:
     evidence_refs: List[str] = field(default_factory=list)
     evidence_summary: Dict[str, Any] = field(default_factory=dict)
     source_gaps: List[Dict[str, Any]] = field(default_factory=list)
+    city: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
+        summary_text = (
+            self.pros[0]
+            if self.pros
+            else (f"位于{self.location}" if self.location else (self.features[0] if self.features else ""))
+        )
+        highlights_list = list(self.features) if self.features else (self.pros[1:4] if len(self.pros) > 1 else [])
+        warnings_list = list(self.cons) if self.cons else []
+        sp = self.shop_profile or {}
+        raw_sp_rating = sp.get("rating") or sp.get("score")
+        valid_sp_rating = (
+            float(raw_sp_rating)
+            if isinstance(raw_sp_rating, (int, float)) and float(raw_sp_rating) > 1.0
+            else None
+        )
+        valid_self_rating = (
+            float(self.rating)
+            if isinstance(self.rating, (int, float)) and float(self.rating) > 1.0
+            else None
+        )
+        valid_score_rating = (
+            float(self.score)
+            if isinstance(self.score, (int, float)) and float(self.score) > 1.0
+            else None
+        )
+        rating_val = valid_self_rating or valid_sp_rating or valid_score_rating
+        price_val = self.average_price or sp.get("average_price") or sp.get("cost_per_person") or sp.get("price")
+        images_val = sp.get("images") if isinstance(sp.get("images"), list) else []
+        image_url_val = sp.get("image_url") or (images_val[0] if images_val else None)
+        city_val = _normalize_city_field(self.city) or _normalize_city_field(sp.get("city"))
         return {
             "name": self.name,
-            "location": self.location,
+            "title": self.name,
+            "city": city_val,
+            "location": self.location or sp.get("address") or sp.get("region"),
+            "address": self.location or sp.get("address"),
+            "region": sp.get("region") or sp.get("business_area"),
+            "category": sp.get("category"),
+            "phone": sp.get("phone"),
+            "openingHours": sp.get("opening_hours") or sp.get("business_hours"),
+            "reviewCount": sp.get("review_count"),
+            "url": sp.get("url") or sp.get("source_url"),
+            "imageUrl": image_url_val,
+            "images": images_val,
+            "recommendedDishes": sp.get("recommended_dishes") or [item.name for item in self.must_try],
+            "dishDetails": sp.get("dish_details") or [],
+            "matchedReviews": sp.get("matched_reviews") or [],
+            "photoGallery": sp.get("photo_gallery") or [],
+            "scoreBreakdown": sp.get("score_breakdown") or {},
+            "promotions": sp.get("promotions") or [],
+            "summary": summary_text,
+            "one_liner": summary_text,
             "features": self.features,
+            "highlights": highlights_list,
+            "warnings": warnings_list,
             "source_notes": self.source_notes,
             "confidence": self.confidence,
             "is_recommended": self.is_recommended,
             "filter_reason": self.filter_reason,
+            "score": self.score or rating_val,
+            "rating": rating_val,
+            "price": price_val,
+            "cost_per_person": price_val,
+            "averagePrice": price_val,
             "wanghong_analysis": self.wanghong_analysis.to_dict() if self.wanghong_analysis else None,
             "shopProfile": self.shop_profile,
+            "shop_profile": self.shop_profile,
             "pros": self.pros,
             "cons": self.cons,
             "mustTry": [item.to_dict() for item in self.must_try] if self.must_try else [],
             "blackList": [item.to_dict() for item in self.black_list] if self.black_list else [],
             "stats": self.stats.to_dict() if self.stats else {"flavor": "", "cost": "", "wait": "", "env": ""},
-            "tags": self.tags,
+            "tags": self.tags or sp.get("tags", []),
             "evidenceRefs": self.evidence_refs,
             "evidenceSummary": self.evidence_summary,
             "sourceGaps": self.source_gaps,

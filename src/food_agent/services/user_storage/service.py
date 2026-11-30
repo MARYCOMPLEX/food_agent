@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 import json
 import os
 import uuid
@@ -21,7 +23,7 @@ from food_agent.foundation.schema_authority import assert_postgres_schema_ready
 
 from .converters import ConverterMixin
 from .models import User
-from .repository import RepositoryMixin
+from .repository import RepositoryMixin, parse_strict_user_uuid
 from .schema import REQUIRED_COLUMNS
 from .search_results import SearchResultsMixin
 
@@ -55,7 +57,9 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
                 "postgresql+asyncpg://", "postgresql://", 1
             )
         self._pool: Optional[asyncpg.Pool] = None
+        self._pool_loop: Optional[asyncio.AbstractEventLoop] = None
         self._initialized = False
+        self._was_initialized_once = False
 
     def _build_database_url(self) -> Optional[str]:
         """Build database URL from environment variables."""
@@ -76,6 +80,48 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
             return f"postgresql://{user}:{password}@{host}:{port}/{db}"
         return f"postgresql://{user}@{host}:{port}/{db}"
 
+    def _detach_stale_pool(self) -> None:
+        """Detach a pool bound to a closed or foreign event loop without awaiting on the dead loop."""
+        old_pool = self._pool
+        bound_loop = self._pool_loop
+        self._pool = None
+        self._pool_loop = None
+        self._initialized = False
+        if old_pool is not None and bound_loop is not None and not bound_loop.is_closed():
+            with suppress(Exception):
+                old_pool.terminate()
+
+    def _is_pool_stale_for_current_loop(self) -> bool:
+        if self._pool is None:
+            return True
+        is_closing_fn = getattr(self._pool, "is_closing", None)
+        if callable(is_closing_fn) and bool(is_closing_fn()):
+            return True
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        bound_loop = self._pool_loop
+        if bound_loop is not None and (bound_loop is not current_loop or bound_loop.is_closed()):
+            return True
+        return False
+
+    async def ensure_active_pool(self, *, auto_init: bool = False) -> Any:
+        """Return an active pool for the current running event loop, rebuilding if loop changed."""
+        if self._pool is not None:
+            if not self._is_pool_stale_for_current_loop():
+                return self._pool
+            self._detach_stale_pool()
+            if self._database_url and ASYNCPG_AVAILABLE:
+                await self.initialize()
+                return self._pool
+            return None
+
+        if (auto_init or self._was_initialized_once) and self._database_url and ASYNCPG_AVAILABLE:
+            await self.initialize()
+            return self._pool
+        return None
+
     async def initialize(self) -> bool:
         """Initialize against the schema provisioned by Alembic."""
         if not ASYNCPG_AVAILABLE:
@@ -86,12 +132,20 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
             logger.warning("Database URL not configured, UserStorageService disabled")
             return False
 
+        if self._pool is not None and not self._is_pool_stale_for_current_loop() and self._initialized:
+            return True
+
+        if self._pool is not None:
+            self._detach_stale_pool()
+
         try:
+            current_loop = asyncio.get_running_loop()
             self._pool = await asyncpg.create_pool(
                 self._database_url,
                 min_size=1,
                 max_size=10,
             )
+            self._pool_loop = current_loop
 
             async with self._pool.acquire() as conn:
                 await assert_postgres_schema_ready(
@@ -104,10 +158,12 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
                 await self._ensure_anonymous_user(conn)
 
             self._initialized = True
+            self._was_initialized_once = True
             logger.info("UserStorageService initialized successfully")
             return True
 
         except Exception as e:
+            self._detach_stale_pool()
             logger.error(f"UserStorageService initialization failed: {e}")
             return False
 
@@ -124,56 +180,128 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
         )
 
     async def close(self) -> None:
-        """Close database connection pool."""
+        """Close database connection pool safely across event loops."""
         if self._pool:
-            await self._pool.close()
+            old_pool = self._pool
+            bound_loop = self._pool_loop
             self._pool = None
+            self._pool_loop = None
             self._initialized = False
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if bound_loop is not None and (
+                bound_loop.is_closed()
+                or (current_loop is not None and bound_loop is not current_loop)
+            ):
+                if not bound_loop.is_closed():
+                    with suppress(Exception):
+                        old_pool.terminate()
+            else:
+                with suppress(Exception):
+                    await old_pool.close()
+
+    @property
+    def is_initialized(self) -> bool:
+        return bool(self._initialized)
+
+    @property
+    def pool(self) -> Any:
+        return self._pool
 
     # =========================================================================
     # User Management
     # =========================================================================
 
-    async def get_or_create_user(self, device_id: str) -> User:
-        """Get existing user by device_id or create new one."""
-        if not self._initialized or not self._pool:
-            return self._anonymous_user()
-
+    async def get_user_by_device_id(self, device_id: str) -> Optional[User]:
+        """Resolve an existing user by device_id (or paired frontend user_/dev_ alias) without creating."""
+        pool = await self.ensure_active_pool()
+        if not self._initialized or not pool:
+            return None
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return None
         try:
-            async with self._pool.acquire() as conn:
-                # Try to get existing user
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     "SELECT * FROM users WHERE device_id = $1",
-                    device_id,
+                    clean_id,
                 )
-
                 if row:
                     return self._row_to_user(row)
+                if clean_id.startswith("user_") and len(clean_id) > 5:
+                    paired_dev = "dev_" + clean_id[5:]
+                    row = await conn.fetchrow(
+                        "SELECT * FROM users WHERE device_id = $1",
+                        paired_dev,
+                    )
+                    if row:
+                        return self._row_to_user(row)
+                elif clean_id.startswith("dev_") and len(clean_id) > 4:
+                    paired_usr = "user_" + clean_id[4:]
+                    row = await conn.fetchrow(
+                        "SELECT * FROM users WHERE device_id = $1",
+                        paired_usr,
+                    )
+                    if row:
+                        return self._row_to_user(row)
+                return None
+        except Exception as e:
+            logger.error(f"get_user_by_device_id failed: {e}")
+            return None
 
-                # Create new user
+    async def get_or_create_user(self, device_id: str) -> User:
+        """Get existing user by device_id or create new one."""
+        pool = await self.ensure_active_pool()
+        if not self._initialized or not pool:
+            return self._anonymous_user()
+
+        clean_id = str(device_id or "").strip()
+        if not clean_id:
+            return self._anonymous_user()
+
+        direct_uuid = parse_strict_user_uuid(clean_id)
+        if direct_uuid is not None:
+            existing_by_uuid = await self.get_user(clean_id)
+            if existing_by_uuid is not None:
+                return existing_by_uuid
+
+        existing = await self.get_user_by_device_id(clean_id)
+        if existing is not None:
+            return existing
+
+        try:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
                     INSERT INTO users (device_id) VALUES ($1)
+                    ON CONFLICT (device_id) DO UPDATE SET updated_at = users.updated_at
                     RETURNING *
                     """,
-                    device_id,
+                    clean_id,
                 )
-                return self._row_to_user(row)
+                return self._row_to_user(row) if row else self._anonymous_user()
 
         except Exception as e:
             logger.error(f"get_or_create_user failed: {e}")
             return self._anonymous_user()
 
     async def get_user(self, user_id: str) -> Optional[User]:
-        """Get user by ID."""
-        if not self._initialized or not self._pool:
+        """Get user by UUID or fallback silently to device_id lookup."""
+        pool = await self.ensure_active_pool()
+        if not self._initialized or not pool:
             return None
 
+        parsed_uuid = parse_strict_user_uuid(user_id)
+        if parsed_uuid is None:
+            return await self.get_user_by_device_id(user_id)
+
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     "SELECT * FROM users WHERE id = $1",
-                    uuid.UUID(user_id),
+                    parsed_uuid,
                 )
                 return self._row_to_user(row) if row else None
 
@@ -190,15 +318,19 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
         location: Optional[str] = None,
         settings: Optional[Dict[str, Any]] = None,
     ) -> Optional[User]:
-        """Update user profile."""
-        if not self._initialized or not self._pool:
+        """Update user profile (auto-resolving non-UUID user_id via get_or_create_user)."""
+        pool = await self.ensure_active_pool()
+        if not self._initialized or not pool:
+            return None
+
+        resolved_uuid = await self._resolve_user_uuid_for_write(user_id)
+        if resolved_uuid is None:
             return None
 
         try:
-            async with self._pool.acquire() as conn:
-                # Build dynamic update
+            async with pool.acquire() as conn:
                 updates = []
-                params = []
+                params: List[Any] = []
                 param_idx = 1
 
                 if name is not None:
@@ -223,10 +355,10 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
                     param_idx += 1
 
                 if not updates:
-                    return await self.get_user(user_id)
+                    return await self.get_user(str(resolved_uuid))
 
                 updates.append("updated_at = NOW()")
-                params.append(uuid.UUID(user_id))
+                params.append(resolved_uuid)
 
                 query = f"""
                     UPDATE users SET {', '.join(updates)}
@@ -242,23 +374,28 @@ class UserStorageService(ConverterMixin, RepositoryMixin, SearchResultsMixin):
             return None
 
     async def get_user_stats(self, user_id: str) -> Dict[str, int]:
-        """Get user statistics."""
-        if not self._initialized or not self._pool:
+        """Get user statistics (excluding soft-deleted favorites)."""
+        pool = await self.ensure_active_pool()
+        if not self._initialized or not pool:
+            return {"saved": 0, "reviews": 0, "visited": 0}
+
+        resolved_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if resolved_uuid is None:
             return {"saved": 0, "reviews": 0, "visited": 0}
 
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 saved = await conn.fetchval(
-                    "SELECT COUNT(*) FROM favorites WHERE user_id = $1",
-                    uuid.UUID(user_id),
+                    "SELECT COUNT(*) FROM favorites WHERE user_id = $1 AND deleted_at IS NULL",
+                    resolved_uuid,
                 )
                 history = await conn.fetchval(
                     "SELECT COUNT(*) FROM search_history WHERE user_id = $1",
-                    uuid.UUID(user_id),
+                    resolved_uuid,
                 )
                 return {
                     "saved": saved or 0,
-                    "reviews": 0,  # Not implemented yet
+                    "reviews": 0,
                     "visited": history or 0,
                 }
         except Exception as e:
@@ -274,9 +411,11 @@ _user_storage_service: Optional[UserStorageService] = None
 
 
 async def get_user_storage_service() -> UserStorageService:
-    """Get or create singleton UserStorageService."""
+    """Get or create singleton UserStorageService, refreshing pool if event loop changed."""
     global _user_storage_service
     if _user_storage_service is None:
         _user_storage_service = UserStorageService()
         await _user_storage_service.initialize()
+    else:
+        await _user_storage_service.ensure_active_pool(auto_init=True)
     return _user_storage_service

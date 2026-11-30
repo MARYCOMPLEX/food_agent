@@ -156,6 +156,14 @@ class Restaurant:
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to API response format."""
+        valid_rating: Optional[float] = None
+        if self.rating is not None and not isinstance(self.rating, bool):
+            try:
+                rf = float(self.rating)
+                if rf > 1.0:
+                    valid_rating = rf
+            except (TypeError, ValueError):
+                valid_rating = None
         return {
             "id": self.id,
             "name": self.name,
@@ -167,7 +175,7 @@ class Restaurant:
             "region": self.region,
             "businessArea": self.business_area,
             "tel": self.tel,
-            "rating": self.rating,
+            "rating": valid_rating,
             "cost": self.cost,
             "openTime": self.open_time,
             "trustScore": round(self.trust_score, 1) if self.trust_score else None,

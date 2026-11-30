@@ -127,13 +127,14 @@ Content-Type: application/json
 
 ## 4. 完整端点清单
 
-下面的清单由测试与运行时 OpenAPI 对照，当前共有 33 个路径、38 个 operation。
+下面的清单由测试与运行时 OpenAPI 对照，当前共有 56 个路径、68 个 operation。
 
 <!-- BEGIN API ENDPOINT INVENTORY -->
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `GET` | `/health` | 进程存活检查 |
 | `GET` | `/metrics` | Prometheus 指标 |
+| `GET` | `/v1/chat/models` | 获取前台可选对话模型列表 |
 | `GET` | `/v1/favorites` | 当前用户收藏列表 |
 | `POST` | `/v1/favorites` | 添加餐厅收藏 |
 | `DELETE` | `/v1/favorites/{restaurantId}` | 删除餐厅收藏 |
@@ -147,24 +148,53 @@ Content-Type: application/json
 | `POST` | `/v1/platform/account-services/{platform}/invoke` | 调用账号绑定的上游能力 |
 | `GET` | `/v1/platform/account-services/{platform}/tools` | 查看上游 MCP 工具描述 |
 | `POST` | `/v1/platform/account-services/{platform}/tools/{tool_name}` | 调用上游 MCP 工具 |
+| `GET` | `/v1/platform/accounts` | 查询已纳管渠道账号摘要列表 |
 | `POST` | `/v1/platform/accounts` | 注册平台账号引用 |
 | `GET` | `/v1/platform/accounts/{platform}/{account_ref}` | 查询平台账号投影 |
 | `POST` | `/v1/platform/accounts/{platform}/{account_ref}/login` | 启动平台登录 |
 | `POST` | `/v1/platform/accounts/{platform}/{account_ref}/login/qr` | 启动 QR 登录 |
 | `POST` | `/v1/platform/accounts/{platform}/{account_ref}/login/re-auth` | 启动重新认证 |
 | `GET` | `/v1/platform/agent-tools/catalog` | 查看 Agent 可见工具投影 |
+| `GET` | `/v1/platform/chat/models` | 控制面读取可选对话模型列表 |
+| `GET` | `/v1/platform/connectors/heartbeat` | 实时检测 MCP 连接器与账号健康心跳 |
+| `GET` | `/v1/platform/connectors/status` | 查询 MCP 连接器状态别名 |
 | `GET` | `/v1/platform/login/{flow_id}` | 查询登录流程状态 |
 | `POST` | `/v1/platform/login/{flow_id}/cancel` | 取消登录流程 |
+| `GET` | `/v1/platform/login/{flow_id}/image` | 代理获取限时登录二维码图像字节流 |
 | `POST` | `/v1/platform/login/{flow_id}/poll` | 推进登录流程 |
 | `GET` | `/v1/platform/login/{flow_id}/qr` | 获取限时 QR 展示引用 |
 | `GET` | `/v1/platform/login/{flow_id}/status` | 查询登录流程状态的显式别名 |
+| `GET` | `/v1/platform/observability/query-families` | 查询证据语料与长期记忆家族新鲜度 |
+| `POST` | `/v1/platform/observability/query-families/{family_id}/refresh` | 刷新指定查询簇证据水位与版本号 |
+| `GET` | `/v1/platform/observability/tasks` | 查询可靠研究任务运行遥测列表 |
+| `GET` | `/v1/platform/ops/llm-models` | 查询运维纳管大模型配置列表 |
+| `POST` | `/v1/platform/ops/llm-models` | 新增运维纳管大模型配置 |
+| `POST` | `/v1/platform/ops/llm-models/test` | 测试大模型端点连通性与延迟 |
+| `DELETE` | `/v1/platform/ops/llm-models/{model_id}` | 删除指定大模型配置 |
+| `PUT` | `/v1/platform/ops/llm-models/{model_id}` | 更新指定大模型配置 |
+| `POST` | `/v1/platform/ops/llm-models/{model_id}/set-default` | 设为系统默认大模型 |
+| `GET` | `/v1/platform/ops/mcp-services` | 查询动态 MCP 服务目录 |
+| `POST` | `/v1/platform/ops/mcp-services` | 注册动态 MCP 服务并热加载 |
+| `POST` | `/v1/platform/ops/mcp-services/probe` | 探测候选 MCP 服务可用性与工具集 |
+| `DELETE` | `/v1/platform/ops/mcp-services/{service_id}` | 移除动态 MCP 服务 |
+| `GET` | `/v1/platform/ops/mcp-services/{service_id}` | 查询 MCP 服务详情与工具目录 |
+| `PUT` | `/v1/platform/ops/mcp-services/{service_id}` | 更新动态 MCP 服务配置 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/categories/{category_name}/toggle` | 按能力分类批量开关 MCP 工具 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/refresh` | 重新探测并热刷新指定 MCP 服务 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/toggle` | 启用或停用指定 MCP 服务 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/tools/batch-toggle` | 批量允许或封禁服务下全部工具 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/tools/test` | 在线调试调用指定 MCP 工具 |
+| `POST` | `/v1/platform/ops/mcp-services/{service_id}/tools/{tool_name}/toggle` | 切换单个 MCP 工具放行状态 |
 | `GET` | `/v1/platform/readiness` | 查询账号服务和 MCP 就绪度 |
 | `POST` | `/v1/search/` | 新建、追问或恢复研究会话 |
+| `POST` | `/v1/search/build-runs/{sessionId}/actions` | 后台研究任务单目标重试动作 |
 | `GET` | `/v1/search/results/{sessionId}` | 获取当前结果快照 |
 | `GET` | `/v1/search/status/{sessionId}` | 获取当前进度快照 |
 | `GET` | `/v1/search/stream/{sessionId}` | 订阅搜索 SSE |
 | `PUT` | `/v1/user/notifications` | 合并更新通知设置 |
 | `PUT` | `/v1/user/preferences` | 合并更新偏好设置 |
+| `GET` | `/v1/user/preferences/tool-approval` | 获取工具调用审批偏好设置 |
+| `PUT` | `/v1/user/preferences/tool-approval` | 更新工具调用审批偏好设置 |
 | `GET` | `/v1/user/profile` | 获取用户资料和统计 |
 | `PUT` | `/v1/user/profile` | 更新用户资料 |
 | `GET` | `/v1/user/settings` | 获取用户资料和完整设置 |

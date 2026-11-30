@@ -908,3 +908,59 @@ def test_workflow_command_uses_versioned_input_and_stable_idempotency_key() -> N
     assert command.idempotency_key == "task-fixed"
     assert command.input["policy_version"] == "reliable-task/v1"
     assert command.input["activity_policy"]["retry_maximum_attempts"] == 3
+
+
+@pytest.mark.unit
+async def test_reliable_coordinator_hydrates_task_and_finalizes_on_unprimed_instance() -> None:
+    store = _ReliableTaskStore()
+    projection_store = InMemoryTaskProgressProjectionStore()
+    first_workflow = _Workflow()
+    first_policy = TemporalReliableResearchPolicy(first_workflow)
+    first_coordinator = ResearchCoordinator(
+        _LegacyPort(),
+        projection_store=projection_store,
+        reliable_task_store=store,
+        reliable_policy=first_policy,
+        reliable_policy_enabled=True,
+    )
+    first_policy.bind_owner(first_coordinator)
+    submitted = await first_coordinator.submit(_request("req-hydrate-1"))
+
+    # Second coordinator instance has empty in-memory caches
+    second_workflow = _Workflow()
+    second_policy = TemporalReliableResearchPolicy(second_workflow)
+    second_coordinator = ResearchCoordinator(
+        _LegacyPort(),
+        projection_store=projection_store,
+        reliable_task_store=store,
+        reliable_policy=second_policy,
+        reliable_policy_enabled=True,
+    )
+    second_policy.bind_owner(second_coordinator)
+
+    # Verify task, plan, and progress hydration
+    hydrated = await second_coordinator.task(submitted.task_id)
+    assert hydrated is not None
+    assert hydrated.task_id == submitted.task_id
+    plan = await second_coordinator.plan(submitted.task_id)
+    assert plan is not None
+
+    # Record progress from unprimed instance
+    progress = await second_coordinator.record_reliable_progress(
+        submitted.task_id,
+        workflow_id=submitted.workflow_id,
+        run_id=submitted.run_id,
+        progress=0.5,
+    )
+    assert progress.progress == 0.5
+
+    # Finalize from unprimed instance
+    finalized = await second_coordinator.finalize_reliable_task(
+        submitted.task_id,
+        workflow_id=submitted.workflow_id,
+        run_id=submitted.run_id,
+        status=TaskStatus.COMPLETED,
+        result={"done": True},
+    )
+    assert finalized.status == TaskStatus.COMPLETED
+

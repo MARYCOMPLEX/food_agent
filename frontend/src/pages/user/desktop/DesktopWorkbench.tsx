@@ -44,6 +44,7 @@ import {
   CheckOutlined,
 } from '@ant-design/icons'
 import { MarkdownContent } from '../../../shared/markdown/MarkdownContent'
+import { polishAssistantSummary } from '../../../lib/food-text'
 import { EvidenceTimeline } from '../../../components/research-surface/EvidenceTimeline'
 import { ControversyPanel } from '../../../components/research-surface/ControversyPanel'
 import { RestaurantComparisonModal } from '../../../components/restaurant/RestaurantComparisonModal'
@@ -254,8 +255,8 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                 <Tag
                   color="processing"
                   style={{ margin: 0, fontSize: 9, padding: '0 4px', lineHeight: '14px', borderRadius: 4, cursor: 'pointer' }}
-                  title="点击立即检测并刷新连接状态"
-                  onClick={() => onRefreshConnectors?.()}
+                  title="点击立即校验真实登录态并刷新连接状态"
+                  onClick={() => onRefreshConnectors?.(true)}
                 >
                   心跳检测
                 </Tag>
@@ -297,20 +298,20 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                           fontSize: 11,
                           padding: '3px 4px',
                           borderRadius: 4,
-                          cursor: !isCtrip ? 'pointer' : 'default',
+                          cursor: 'pointer',
                           transition: 'background-color 0.2s',
                         }}
                         onMouseEnter={(e) => {
-                          if (!isCtrip) e.currentTarget.style.backgroundColor = '#f5f5f5'
+                          e.currentTarget.style.backgroundColor = '#f5f5f5'
                         }}
                         onMouseLeave={(e) => {
-                          if (!isCtrip) e.currentTarget.style.backgroundColor = 'transparent'
+                          e.currentTarget.style.backgroundColor = 'transparent'
                         }}
                       >
                         <Space
                           size={4}
                           onClick={() => {
-                            if (!isCtrip) setLoginModalPlatform(platform)
+                            setLoginModalPlatform(platform)
                           }}
                         >
                           <span
@@ -328,34 +329,37 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                           {isAuth ? (
                             <>
                               <Tag color="success" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '16px' }}>
-                                已连通
+                                {isCtrip ? '已连通 (免登录)' : '已连通'}
                               </Tag>
-                              {!isCtrip && (
-                                <Button
-                                  type="link"
-                                  size="small"
-                                  style={{ padding: 0, fontSize: 11, height: 'auto', color: '#1677ff' }}
-                                  onClick={(e) => {
-                                    e.stopPropagation()
-                                    setLoginModalPlatform(platform)
-                                  }}
-                                >
-                                  重新授权
-                                </Button>
-                              )}
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, fontSize: 11, height: 'auto', color: '#1677ff' }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setLoginModalPlatform(platform)
+                                }}
+                              >
+                                重新授权
+                              </Button>
                             </>
                           ) : isOnline ? (
-                            <Button
-                              type="link"
-                              size="small"
-                              style={{ padding: 0, fontSize: 11, height: 'auto', color: '#fa8c16' }}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                setLoginModalPlatform(platform)
-                              }}
-                            >
-                              扫码授权
-                            </Button>
+                            <>
+                              <Tag color="warning" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '16px' }}>
+                                {(svc as any).status_text || '待扫码授权'}
+                              </Tag>
+                              <Button
+                                type="link"
+                                size="small"
+                                style={{ padding: 0, fontSize: 11, height: 'auto', color: '#fa8c16' }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setLoginModalPlatform(platform)
+                                }}
+                              >
+                                扫码授权
+                              </Button>
+                            </>
                           ) : (
                             <Tag color="default" style={{ margin: 0, fontSize: 10, padding: '0 4px', lineHeight: '16px' }}>
                               服务离线
@@ -574,8 +578,11 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                   const isLatest = turnIdx === sessionTurns.length - 1
                   const turnRunning = turn.assistantMessage.isRunning
                   const turnPlan = turn.assistantMessage.plan || []
-                  const turnSummary = turn.assistantMessage.summary
+                  const rawTurnSummary = turn.assistantMessage.summary || ''
                   const turnRecs = turn.assistantMessage.recommendations || []
+                  const turnSummary = turnRunning
+                    ? rawTurnSummary
+                    : polishAssistantSummary(rawTurnSummary, turnRecs.length > 0)
                   const turnControversies = turn.assistantMessage.controversies || []
                   const turnProfiles = turn.assistantMessage.profiles || []
 
@@ -698,22 +705,29 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                                           ellipsis={{ rows: 2 }}
                                           style={{ margin: 0, fontSize: 13, color: '#434343' }}
                                         >
-                                          {rec.summary}
+                                          {rec.summary || (rec.pros && rec.pros[0]) || (matchedProfile?.address ? `地址：${matchedProfile.address}` : '基于多方平台口碑综合建立的店铺档案')}
                                         </Typography.Paragraph>
 
                                         {/* Highlights & Warnings */}
-                                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                                          {rec.highlights?.map((h: string, i: number) => (
-                                            <Tag key={`h_${i}`} color="success" style={{ borderRadius: 4 }}>
-                                              {h}
-                                            </Tag>
-                                          ))}
-                                          {rec.warnings?.map((w: string, i: number) => (
-                                            <Tag key={`w_${i}`} color="warning" style={{ borderRadius: 4 }}>
-                                              {w}
-                                            </Tag>
-                                          ))}
-                                        </div>
+                                        {((rec.highlights && rec.highlights.length > 0) || (rec.warnings && rec.warnings.length > 0) || (rec.features && rec.features.length > 0)) && (
+                                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                                            {rec.highlights?.map((h: string, i: number) => (
+                                              <Tag key={`h_${i}`} color="success" style={{ borderRadius: 4 }}>
+                                                {h}
+                                              </Tag>
+                                            ))}
+                                            {rec.features?.filter((f: string) => !rec.highlights?.includes(f)).slice(0, 3).map((f: string, i: number) => (
+                                              <Tag key={`f_${i}`} color="cyan" style={{ borderRadius: 4 }}>
+                                                {f}
+                                              </Tag>
+                                            ))}
+                                            {rec.warnings?.map((w: string, i: number) => (
+                                              <Tag key={`w_${i}`} color="warning" style={{ borderRadius: 4 }}>
+                                                避坑: {w}
+                                              </Tag>
+                                            ))}
+                                          </div>
+                                        )}
 
                                         {/* Action Row */}
                                         <Flex justify="space-between" align="center" style={{ paddingTop: 4 }}>
@@ -917,12 +931,12 @@ export function DesktopWorkbench(props: SharedWorkbenchProps) {
                     const xhsConnected = mcpServices.some((s) => {
                       const sid = (s.service_id || '').toLowerCase()
                       const plat = (s.platform || (s.channels && s.channels[0]) || '').toLowerCase()
-                      return (plat.includes('xhs') || sid.includes('xhs')) && (s.is_authenticated || s.account_status === 'active')
+                      return (plat.includes('xhs') || sid.includes('xhs')) && Boolean(s.is_authenticated)
                     })
                     const dpConnected = mcpServices.some((s) => {
                       const sid = (s.service_id || '').toLowerCase()
                       const plat = (s.platform || (s.channels && s.channels[0]) || '').toLowerCase()
-                      return (plat.includes('dianping') || sid.includes('dianping')) && (s.is_authenticated || s.account_status === 'active')
+                      return (plat.includes('dianping') || sid.includes('dianping')) && Boolean(s.is_authenticated)
                     })
                     const ctripConnected = mcpServices.some((s) => {
                       const sid = (s.service_id || '').toLowerCase()

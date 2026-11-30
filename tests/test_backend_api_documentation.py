@@ -81,7 +81,7 @@ def test_backend_guide_inventory_matches_every_runtime_operation() -> None:
     documented = set(INVENTORY_ROW.findall(inventory))
 
     assert documented == _runtime_operations()
-    assert len(documented) == 38
+    assert len(documented) == 68
 
 
 def test_backend_guide_states_current_protocol_boundaries() -> None:

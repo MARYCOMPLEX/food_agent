@@ -7,9 +7,6 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from dotenv import load_dotenv
-load_dotenv()
-
 
 def test_chat_message():
     print("=" * 60)
@@ -30,9 +27,7 @@ def test_chat_message():
     
     json_str = msg.to_json()
     msg2 = ChatMessage.from_json(json_str)
-    print(f"  [OK] JSON round-trip: {msg.content == msg2.content}")
-    
-    return True
+    assert msg.content == msg2.content
 
 
 def test_redis_memory_fallback():
@@ -66,9 +61,6 @@ def test_redis_memory_fallback():
     
     memory.clear_session(session_id)
     assert not memory.session_exists(session_id)
-    print(f"  [OK] cleared")
-    
-    return True
 
 
 async def test_session_manager():
@@ -98,27 +90,16 @@ async def test_session_manager():
     print(f"  [OK] Cleared")
     
     await manager.close()
-    return True
 
 
 async def main():
-    print("\nSession Management Test\n")
-    
-    results = {}
-    results["chat_message"] = test_chat_message()
-    results["redis_memory"] = test_redis_memory_fallback()
-    results["session_manager"] = await test_session_manager()
-    
-    print("\n" + "=" * 60)
-    print("Summary")
-    print("=" * 60)
-    
-    passed = all(results.values())
-    for name, ok in results.items():
-        print(f"  {'[OK]' if ok else '[X]'} {name}")
-    
-    print("\n" + ("SUCCESS!" if passed else "FAILED"))
-    return passed
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    test_chat_message()
+    test_redis_memory_fallback()
+    await test_session_manager()
+    return True
 
 
 if __name__ == "__main__":

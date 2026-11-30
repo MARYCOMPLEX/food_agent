@@ -743,7 +743,25 @@ class ReliableResearchActivities:
         if activity_version != RESEARCH_ACTIVITY_VERSION:
             raise ApplicationError("unsupported research Activity contract", type="ValidationError")
         value = ResearchWorkflowInput.model_validate(raw_input)
-        result = await self._executor(value, f"{value.task_id}:execute")
+        heartbeat_task: asyncio.Task[None] | None = None
+        if activity.in_activity():
+            interval = max(1.0, min(5.0, float(self._config.heartbeat_timeout_seconds) / 3.0))
+
+            async def _heartbeat_loop() -> None:
+                while True:
+                    activity.heartbeat({"task_id": value.task_id})
+                    await asyncio.sleep(interval)
+
+            heartbeat_task = asyncio.create_task(_heartbeat_loop())
+        try:
+            result = await self._executor(value, f"{value.task_id}:execute")
+        finally:
+            if heartbeat_task is not None:
+                heartbeat_task.cancel()
+                try:
+                    await heartbeat_task
+                except asyncio.CancelledError:
+                    pass
         if not isinstance(result, Mapping):
             raise ApplicationError(
                 "research executor returned a non-object", type="ValidationError"

@@ -176,3 +176,128 @@ async def test_short_city_query_evaluated_by_llm_as_research(
     assert intent == "research"
     mock_llm_service.call.assert_called_once()
 
+
+@pytest.mark.asyncio
+async def test_search_stream_attributes_planner_failure_to_step1(
+    mock_llm_service: MagicMock,
+    mock_workflow: MagicMock,
+    test_emitter: SearchEventEmitter,
+) -> None:
+    from types import SimpleNamespace
+    from food_agent.contracts import ResearchGap
+    from food_agent.schemas import XHSFoodResponse
+
+    mock_llm_service.call.return_value = AIMessage(
+        content='{"intent": "research", "reason": "明确的美食探店需求"}'
+    )
+    mock_workflow.execute.return_value = SimpleNamespace(
+        intent=None,
+        response=XHSFoodResponse(
+            status="error",
+            summary="未识别到有充分评论证据支持的候选店铺。",
+            error_message="调查未能获得可用证据",
+            recommendations=[],
+        ),
+        run=SimpleNamespace(
+            notes=(),
+            profiles=(),
+            evidence_refs=(),
+            gaps=(
+                ResearchGap(
+                    source="adaptive",
+                    operation="planner",
+                    code="model_error",
+                    message="model response is not valid structured JSON",
+                ),
+            ),
+        ),
+    )
+
+    orchestrator = XHSFoodOrchestrator(workflow=mock_workflow, llm_service=mock_llm_service)
+    await orchestrator.search_stream("苏州虎丘本地人吃的美食店铺", test_emitter)
+
+    steps_by_id = {step["id"]: step for step in test_emitter.steps}
+    assert steps_by_id["step1"]["status"] == "error"
+    assert steps_by_id["step2"]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_search_stream_midstream_timeout_never_splices_diagnostic_fallback(
+    mock_workflow: MagicMock,
+) -> None:
+    """When streaming synthesis times out mid-bullet, orchestrator must NOT splice raw workflow summary onto partial chunks."""
+    import asyncio
+    from types import SimpleNamespace
+    from food_agent.events.bus import InMemoryEventBus
+    from food_agent.events.emitter import SearchEventEmitter
+    from food_agent.schemas import RestaurantRecommendation, XHSFoodResponse
+
+    class _TruncatingStreamLLM:
+        async def call(self, _messages, **_kwargs):
+            return AIMessage(content='{"intent": "research", "reason": "探店需求"}')
+
+        async def astream(self, _messages):
+            yield "从小红书实时采集的9篇笔记中核验。\n\n- **叶记潮汕鲜牛肉火锅**（"
+            raise asyncio.TimeoutError("stream timed out")
+
+    rec = RestaurantRecommendation(
+        name="叶记潮汕鲜牛肉火锅",
+        location="吴兴区",
+        rating=4.6,
+        average_price=85,
+        pros=["鲜切吊龙品质稳[赞R]"],
+        shop_profile={
+            "region": "吴兴区",
+            "rating": 4.6,
+            "average_price": 85,
+            "recommended_dishes": ["吊龙", "胸口朥"],
+        },
+    )
+    mock_workflow.execute.return_value = SimpleNamespace(
+        intent=None,
+        response=XHSFoodResponse(
+            status="ok",
+            summary="已从评论证据识别 6 家候选店铺，补充 6 份结构化店铺资料（partial）；依据证据：368 条",
+            recommendations=[rec],
+        ),
+        run=SimpleNamespace(
+            notes=(SimpleNamespace(id="n1", title="湖州美食", comments=(SimpleNamespace(id="c1", content="叶记好吃"),)),),
+            profiles=(SimpleNamespace(name="叶记潮汕鲜牛肉火锅"),),
+            evidence_refs=("ev1",),
+            gaps=(),
+        ),
+    )
+
+    bus = InMemoryEventBus()
+    emitter = SearchEventEmitter("sess-md-summary-test", bus)
+    orchestrator = XHSFoodOrchestrator(workflow=mock_workflow, llm_service=_TruncatingStreamLLM())
+    await orchestrator.search_stream("找一下湖州本地人吃的美食店铺", emitter)
+
+    # Verify chunks did NOT splice `已从评论证据识别...` after the partial chunk
+    import json
+
+    emitted_sse: list[tuple[str, dict]] = []
+    async for _, ev in bus.subscribe("sess-md-summary-test", "0-0"):
+        sse = ev.to_sse()
+        ev_name = str(sse.get("event") or "")
+        ev_data = json.loads(sse["data"]) if isinstance(sse.get("data"), str) else (sse.get("data") or {})
+        emitted_sse.append((ev_name, ev_data))
+        if ev_name in {"done", "error"}:
+            break
+    chunk_texts = "".join(str(d.get("text") or d.get("chunk") or "") for name, d in emitted_sse if name == "chunk")
+    assert "已从评论证据识别" not in chunk_texts
+
+    # Verify final result event & persisted context carry complete, balanced Markdown with bullet list
+    result_events = [d for name, d in emitted_sse if name == "result"]
+    assert len(result_events) == 1
+    final_md = str(result_events[0].get("summary") or "")
+    assert "\n\n- **叶记潮汕鲜牛肉火锅**" in final_md
+    assert "★ 4.6" in final_md
+    assert "人均 ¥85" in final_md
+    assert "[赞R]" not in final_md
+    assert "已从评论证据识别" not in final_md
+    assert final_md.count("（") == final_md.count("）")
+    assert orchestrator.context.last_summary == final_md
+
+
+

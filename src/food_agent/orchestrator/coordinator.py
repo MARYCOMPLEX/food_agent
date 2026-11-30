@@ -368,37 +368,33 @@ class ResearchCoordinator:
             )
         )
 
+    async def _hydrate_reliable_task_locked(
+        self, task_id: str
+    ) -> tuple[ResearchTask | None, ResearchRequest | None]:
+        task = self._tasks.get(task_id)
+        request = self._reliable_requests.get(task_id)
+        if task is not None and request is not None:
+            return task, request
+        if self._reliable_task_store is not None:
+            stored = await self._reliable_task_store.get(task_id)
+            if stored is not None:
+                stored_task, stored_request = stored
+                if task is None:
+                    task = stored_task
+                    self._tasks[task_id] = task
+                if request is None:
+                    request = stored_request
+                    self._reliable_requests[task_id] = request
+                self._remember_reliable_plan(stored_task, stored_request)
+        return task, request
+
     async def reliable_task(self, task_id: str) -> ResearchTask | None:
-        task = await self.task(task_id)
-        if task is not None or self._reliable_task_store is None:
-            return task
-        stored = await self._reliable_task_store.get(task_id)
-        if stored is None:
-            return None
-        stored_task, stored_request = stored
-        async with self._state_lock:
-            current = self._tasks.get(task_id)
-            if current is not None:
-                return current
-            self._tasks[task_id] = stored_task
-            self._reliable_requests[task_id] = stored_request
-            self._remember_reliable_plan(stored_task, stored_request)
-        return stored_task
+        return await self.task(task_id)
 
     async def reliable_request(self, task_id: str) -> ResearchRequest | None:
         async with self._state_lock:
-            request = self._reliable_requests.get(task_id)
-        if request is not None or self._reliable_task_store is None:
+            _, request = await self._hydrate_reliable_task_locked(task_id)
             return request
-        stored = await self._reliable_task_store.get(task_id)
-        if stored is None:
-            return None
-        stored_task, stored_request = stored
-        async with self._state_lock:
-            self._tasks.setdefault(task_id, stored_task)
-            self._reliable_requests.setdefault(task_id, stored_request)
-            self._remember_reliable_plan(stored_task, stored_request)
-        return stored_request
 
     async def attach_reliable_run(self, task_id: str, workflow_run: WorkflowRun) -> ResearchTask:
         """Attach a Temporal run and open a new turn for an explicit retry."""
@@ -406,7 +402,7 @@ class ResearchCoordinator:
         retry_projection: TaskProgressProjection | None = None
         request: ResearchRequest | None = None
         async with self._state_lock:
-            task = self._tasks.get(task_id)
+            task, request = await self._hydrate_reliable_task_locked(task_id)
             if task is None:
                 raise LookupError(task_id)
             request = self._reliable_requests.get(task_id)
@@ -526,7 +522,7 @@ class ResearchCoordinator:
         persisted_task: ResearchTask | None = None
         request: ResearchRequest | None = None
         async with self._state_lock:
-            task = self._tasks.get(task_id)
+            task, request = await self._hydrate_reliable_task_locked(task_id)
             if task is not None:
                 persisted_task = task.model_copy(
                     update={
@@ -535,7 +531,6 @@ class ResearchCoordinator:
                     }
                 )
                 self._tasks[task_id] = persisted_task
-                request = self._reliable_requests.get(task_id)
         if (
             self._reliable_task_store is not None
             and persisted_task is not None
@@ -582,7 +577,7 @@ class ResearchCoordinator:
         effective = await self._projection_store.put(projection)
         request: ResearchRequest | None = None
         async with self._state_lock:
-            task = self._tasks.get(task_id)
+            task, request = await self._hydrate_reliable_task_locked(task_id)
             if task is None:
                 raise LookupError(task_id)
             if task.status.is_terminal:
@@ -596,7 +591,6 @@ class ResearchCoordinator:
                 }
             )
             self._tasks[task_id] = updated
-            request = self._reliable_requests.get(task_id)
             event_type = {
                 TaskStatus.COMPLETED: "task.completed",
                 TaskStatus.FAILED: "task.failed",
@@ -622,7 +616,7 @@ class ResearchCoordinator:
     async def _next_reliable_turn_locked(self, request: ResearchRequest) -> int:
         target = request.target_task_id
         if target:
-            prior = self._tasks.get(target)
+            prior, _ = await self._hydrate_reliable_task_locked(target)
             if prior is not None and prior.turn_id is not None:
                 try:
                     return int(prior.turn_id) + 1
@@ -632,11 +626,16 @@ class ResearchCoordinator:
 
     async def task(self, task_id: str) -> ResearchTask | None:
         async with self._state_lock:
-            return self._tasks.get(task_id)
+            task, _ = await self._hydrate_reliable_task_locked(task_id)
+            return task
 
     async def plan(self, task_id: str) -> ResearchPlan | None:
         async with self._state_lock:
-            return self._plans.get(task_id)
+            plan = self._plans.get(task_id)
+            if plan is None and self._reliable_task_store is not None:
+                await self._hydrate_reliable_task_locked(task_id)
+                plan = self._plans.get(task_id)
+            return plan
 
     async def progress(self, task_id: str) -> TaskProgressProjection | None:
         return await self._projection_store.get(task_id)
@@ -757,32 +756,53 @@ class ResearchCoordinator:
 
     async def _record_admission(self, admission: ResearchTaskAdmission, *, query: str) -> None:
         now = _safe_now(self._clock)
-        plan = _legacy_plan(admission, query=query)
-        event_id = f"{admission.task_id}:{admission.turn_id}:accepted"
+        effective_task_id = admission.task_id
+        existing_proj: TaskProgressProjection | None = None
+        if (
+            admission.operation is ResearchOperation.REFINE
+            and callable(getattr(self._projection_store, "get_by_session_id", None))
+        ):
+            with suppress(Exception):
+                cand_proj = await self._projection_store.get_by_session_id(admission.session_id)  # type: ignore[attr-defined]
+                if cand_proj is not None and cand_proj.task_id:
+                    existing_proj = cand_proj
+                    effective_task_id = cand_proj.task_id
+
+        effective_admission = (
+            admission
+            if effective_task_id == admission.task_id
+            else admission.model_copy(update={"task_id": effective_task_id})
+        )
+        plan = _legacy_plan(effective_admission, query=query)
+        event_id = f"{effective_task_id}:{admission.turn_id}:accepted"
         projection = TaskProgressProjection(
-            task_id=admission.task_id,
+            task_id=effective_task_id,
             session_id=admission.session_id,
             turn_id=str(admission.turn_id),
             status=TaskStatus.RUNNING,
             current_step_id=_LEGACY_STEPS[0][0],
             last_event_id=event_id,
+            workflow_id=existing_proj.workflow_id if existing_proj is not None else None,
+            run_id=existing_proj.run_id if existing_proj is not None else None,
             updated_at=now,
         )
         task = ResearchTask(
-            task_id=admission.task_id,
-            request_id=f"legacy:{admission.task_id}:turn:{admission.turn_id}",
+            task_id=effective_task_id,
+            request_id=f"legacy:{effective_task_id}:turn:{admission.turn_id}",
             operation=admission.operation,
             domain="food",
             status=TaskStatus.RUNNING,
             turn_id=str(admission.turn_id),
             plan_id=plan.plan_id,
+            workflow_id=existing_proj.workflow_id if existing_proj is not None else None,
+            run_id=existing_proj.run_id if existing_proj is not None else None,
             progress_projection=projection,
             created_at=now,
             updated_at=now,
         )
         event = TaskEvent(
             event_id=event_id,
-            task_id=admission.task_id,
+            task_id=effective_task_id,
             event_type="task.accepted",
             occurred_at=now,
             turn_id=str(admission.turn_id),
@@ -791,9 +811,9 @@ class ResearchCoordinator:
             step_id=_LEGACY_STEPS[0][0],
         )
         async with self._state_lock:
-            self._tasks[admission.task_id] = task
+            self._tasks[effective_task_id] = task
             self._remember_plan(plan)
-            self._events.setdefault(admission.task_id, []).append(event)
+            self._events.setdefault(effective_task_id, []).append(event)
         await self._projection_store.put(projection)
 
     async def _sync_legacy_projection(

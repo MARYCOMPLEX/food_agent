@@ -197,3 +197,63 @@ async def test_base_url_normalization(tmp_path):
     )
     assert kwargs["base_url"] == "https://api.deepseek.com/v1/"
 
+
+@pytest.mark.asyncio
+async def test_prefer_dynamic_config_and_context_model_override(tmp_path, monkeypatch):
+    from food_agent.services.llm_service import bind_requested_llm_model
+
+    db_file = str(tmp_path / "test_dynamic_priority.db")
+    storage = LLMConfigStorage(db_file)
+    await storage.initialize()
+    await storage.save_model(
+        {
+            "model_id": "model_reasoning_128k",
+            "model_name": "deepseek-v4.1-flash-1017",
+            "display_name": "DeepSeek V4.1 Flash",
+            "provider": "OpenAI",
+            "base_url": "https://tokenrhythm.studio/v1/",
+            "api_key": "sk-reasoning-key",
+            "temperature": 0.3,
+            "max_tokens": 128000,
+            "reasoning_effort": "high",
+            "is_default": True,
+            "is_user_selectable": True,
+        }
+    )
+    await storage.save_model(
+        {
+            "model_id": "model_secondary",
+            "model_name": "deepseek-chat",
+            "display_name": "DeepSeek Chat",
+            "provider": "DeepSeek",
+            "base_url": "https://api.deepseek.com/v1/",
+            "api_key": "sk-secondary-key",
+            "temperature": 0.1,
+            "max_tokens": 8192,
+            "is_default": False,
+            "is_user_selectable": True,
+        }
+    )
+
+    monkeypatch.setattr(LLMConfigStorage, "_instance", storage)
+    LLMService.clear_cache()
+
+    service = LLMService(
+        model_name="gpt-5.6-sol",
+        temperature=0.2,
+        max_tokens=1024,
+        reasoning_effort="xhigh",
+        prefer_dynamic_config=True,
+    )
+    default_client = service.get_llm()
+    assert default_client.model_name == "deepseek-v4.1-flash-1017"
+    assert default_client.max_tokens == 128000
+    assert default_client.temperature == 0.3
+
+    with bind_requested_llm_model("deepseek-chat"):
+        override_client = service.get_llm()
+        assert override_client.model_name == "deepseek-chat"
+        assert override_client.max_tokens == 8192
+        assert override_client.temperature == 0.1
+
+

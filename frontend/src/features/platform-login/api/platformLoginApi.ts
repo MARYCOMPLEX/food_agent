@@ -4,13 +4,46 @@ import type {
   PlatformQrPresentation,
 } from '../../../shared/contracts'
 
+const inFlightQrStarts = new Map<string, { promise: Promise<PlatformLoginFlow>; expiresAt: number }>()
+
 export const platformLoginApi = {
-  startQrLogin: async (platform: string, accountRef: string): Promise<PlatformLoginFlow> => {
+  startQrLogin: async (
+    platform: string,
+    accountRef: string,
+    options?: { forceNew?: boolean },
+  ): Promise<PlatformLoginFlow> => {
+    const cacheKey = `${platform}:${accountRef}`
+    const now = Date.now()
+    if (!options?.forceNew) {
+      const existing = inFlightQrStarts.get(cacheKey)
+      if (existing && existing.expiresAt > now) {
+        return existing.promise
+      }
+    }
+    const promise = httpClient
+      .post<any>(`/v1/platform/accounts/${platform}/${accountRef}/login/qr`, { mode: 'qr' })
+      .then((res) => (res?.flow || res) as PlatformLoginFlow)
+      .catch((err) => {
+        inFlightQrStarts.delete(cacheKey)
+        throw err
+      })
+    inFlightQrStarts.set(cacheKey, { promise, expiresAt: now + 1500 })
+    return promise
+  },
+
+  startBrowserAssistedLogin: async (platform: string, accountRef: string): Promise<PlatformLoginFlow> => {
     const res = await httpClient.post<any>(
-      `/v1/platform/accounts/${platform}/${accountRef}/login/qr`,
-      { mode: 'qr' },
+      `/v1/platform/accounts/${platform}/${accountRef}/login/browser`,
+      {},
     )
     return (res?.flow || res) as PlatformLoginFlow
+  },
+
+  importCookieSession: async (platform: string, accountRef: string, cookie: string): Promise<any> => {
+    return httpClient.post<any>(
+      `/v1/platform/accounts/${platform}/${accountRef}/login/cookie`,
+      { cookie },
+    )
   },
 
   getQrPresentation: async (flowId: string): Promise<PlatformQrPresentation> => {

@@ -71,10 +71,103 @@
       "FavoriteAddRequest": {
         "description": "POST /v1/favorites 请求体.",
         "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选分类别名",
+            "title": "Category"
+          },
+          "cuisine": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选菜系/品类",
+            "title": "Cuisine"
+          },
+          "location": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选位置/商圈",
+            "title": "Location"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选餐厅名称（用于即时补齐门店档案）",
+            "title": "Name"
+          },
+          "priceRange": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选人均价格",
+            "title": "Pricerange"
+          },
+          "rating": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选权威评分 (>1.0)",
+            "title": "Rating"
+          },
           "restaurantId": {
             "description": "餐厅Hash ID (32字符)",
             "title": "Restaurantid",
             "type": "string"
+          },
+          "tags": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "可选标签列表",
+            "title": "Tags"
           }
         },
         "required": [
@@ -181,6 +274,372 @@
           "query"
         ],
         "title": "HistoryAddRequest",
+        "type": "object"
+      },
+      "LLMModelTestRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "model_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Id"
+          },
+          "model_name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Model Name",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort"
+          }
+        },
+        "required": [
+          "model_name",
+          "base_url"
+        ],
+        "title": "LLMModelTestRequest",
+        "type": "object"
+      },
+      "LLMModelUpsertRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key"
+          },
+          "base_url": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "display_name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Display Name",
+            "type": "string"
+          },
+          "is_default": {
+            "default": false,
+            "title": "Is Default",
+            "type": "boolean"
+          },
+          "is_user_selectable": {
+            "default": true,
+            "title": "Is User Selectable",
+            "type": "boolean"
+          },
+          "max_tokens": {
+            "default": 1024,
+            "maximum": 128000.0,
+            "minimum": 1.0,
+            "title": "Max Tokens",
+            "type": "integer"
+          },
+          "model_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model Id"
+          },
+          "model_name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Model Name",
+            "type": "string"
+          },
+          "provider": {
+            "default": "OpenAI",
+            "maxLength": 64,
+            "title": "Provider",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "anyOf": [
+              {
+                "maxLength": 32,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning Effort"
+          },
+          "temperature": {
+            "default": 0.2,
+            "maximum": 2.0,
+            "minimum": 0.0,
+            "title": "Temperature",
+            "type": "number"
+          }
+        },
+        "required": [
+          "model_name",
+          "display_name",
+          "base_url"
+        ],
+        "title": "LLMModelUpsertRequest",
+        "type": "object"
+      },
+      "McpBatchToggleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "title": "McpBatchToggleRequest",
+        "type": "object"
+      },
+      "McpCategoryToggleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "title": "McpCategoryToggleRequest",
+        "type": "object"
+      },
+      "McpProbeRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "base_url": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Channels",
+            "type": "array"
+          },
+          "mcp_url": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Url"
+          },
+          "protocol": {
+            "default": "http+mcp",
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_id": {
+            "default": "probe-check",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Service Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 10.0,
+            "exclusiveMinimum": 0.1,
+            "maximum": 120.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "base_url"
+        ],
+        "title": "McpProbeRequest",
+        "type": "object"
+      },
+      "McpServiceUpsertRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "auth_ref": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auth Ref"
+          },
+          "base_url": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Base Url",
+            "type": "string"
+          },
+          "capabilities": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Capabilities",
+            "type": "array"
+          },
+          "channels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Channels",
+            "type": "array"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "mcp_url": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Mcp Url"
+          },
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "protocol": {
+            "default": "http+mcp",
+            "title": "Protocol",
+            "type": "string"
+          },
+          "service_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "title": "Service Id",
+            "type": "string"
+          },
+          "timeout_seconds": {
+            "default": 30.0,
+            "exclusiveMinimum": 0.1,
+            "maximum": 120.0,
+            "title": "Timeout Seconds",
+            "type": "number"
+          }
+        },
+        "required": [
+          "service_id",
+          "name",
+          "base_url"
+        ],
+        "title": "McpServiceUpsertRequest",
+        "type": "object"
+      },
+      "McpToggleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "enabled"
+        ],
+        "title": "McpToggleRequest",
+        "type": "object"
+      },
+      "McpToolTestRequest": {
+        "properties": {
+          "arguments": {
+            "additionalProperties": true,
+            "title": "Arguments",
+            "type": "object"
+          },
+          "tool_name": {
+            "title": "Tool Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name"
+        ],
+        "title": "McpToolTestRequest",
+        "type": "object"
+      },
+      "McpToolToggleRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "allowed"
+        ],
+        "title": "McpToolToggleRequest",
         "type": "object"
       },
       "PlatformAccountCreateRequest": {
@@ -364,6 +823,41 @@
         "title": "SearchStatusResponse",
         "type": "object"
       },
+      "ToolApprovalPreferencePayload": {
+        "properties": {
+          "approval_preference": {
+            "default": "ask",
+            "title": "Approval Preference",
+            "type": "string"
+          },
+          "config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Config"
+          },
+          "integration_name": {
+            "default": "",
+            "title": "Integration Name",
+            "type": "string"
+          },
+          "tool_name": {
+            "title": "Tool Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_name"
+        ],
+        "title": "ToolApprovalPreferencePayload",
+        "type": "object"
+      },
       "UnifiedSearchRequest": {
         "description": "POST /v1/search/ 统一请求体.\n\n智能判断操作类型：\n- 无 sessionId → 新查询（必须有 query）\n- 有 sessionId + query → 追问/继续对话\n- 有 sessionId + 无 query → 恢复历史会话",
         "properties": {
@@ -383,6 +877,22 @@
             "title": "Expectedsessionversions",
             "type": "object"
           },
+          "history": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "会话历史记录（多轮对话上下文）",
+            "title": "History"
+          },
           "location": {
             "anyOf": [
               {
@@ -397,6 +907,18 @@
             ],
             "description": "位置坐标 {lat, lng}",
             "title": "Location"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "本次查询指定使用的大模型标识（model_id 或 model_name）",
+            "title": "Model"
           },
           "platforms": {
             "description": "本次允许使用的 MCP 平台；默认先取 XHS 评论，再用点评补充店铺档案",
@@ -612,6 +1134,27 @@
         "summary": "Metrics Endpoint"
       }
     },
+    "/v1/chat/models": {
+      "get": {
+        "operationId": "list_chat_models_v1_chat_models_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Chat Models V1 Chat Models Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Chat Models",
+        "tags": [
+          "chat"
+        ]
+      }
+    },
     "/v1/favorites": {
       "get": {
         "description": "Get all user's favorites with full restaurant details.",
@@ -676,7 +1219,7 @@
         ]
       },
       "post": {
-        "description": "Add a restaurant to favorites.\n\nRequires the restaurant to exist in the restaurants table.",
+        "description": "Add a restaurant to favorites and ingest INFERRED personalization affinity.",
         "operationId": "add_favorite_v1_favorites_post",
         "parameters": [
           {
@@ -752,7 +1295,7 @@
     },
     "/v1/favorites/{restaurantId}": {
       "delete": {
-        "description": "Remove a restaurant from favorites.",
+        "description": "Remove a restaurant from favorites and revoke its INFERRED personalization affinity.",
         "operationId": "remove_favorite_v1_favorites__restaurantId__delete",
         "parameters": [
           {
@@ -1524,6 +2067,80 @@
       }
     },
     "/v1/platform/accounts": {
+      "get": {
+        "description": "List redacted account projections across configured channels (zero credential exposure).",
+        "operationId": "list_platform_accounts_v1_platform_accounts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "verify",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Verify",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Platform Accounts V1 Platform Accounts Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Platform Accounts",
+        "tags": [
+          "platform"
+        ]
+      },
       "post": {
         "operationId": "register_platform_account_v1_platform_accounts_post",
         "parameters": [
@@ -1618,6 +2235,16 @@
             "schema": {
               "title": "Account Ref",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "verify",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Verify",
+              "type": "boolean"
             }
           },
           {
@@ -2081,6 +2708,179 @@
         ]
       }
     },
+    "/v1/platform/chat/models": {
+      "get": {
+        "operationId": "list_chat_models_platform_v1_platform_chat_models_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Chat Models Platform V1 Platform Chat Models Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Chat Models Platform",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/connectors/heartbeat": {
+      "get": {
+        "description": "Real-time heartbeat checking both MCP daemon reachability and account authorization status.",
+        "operationId": "get_connectors_heartbeat_v1_platform_connectors_heartbeat_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "verify",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Verify",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Get Connectors Heartbeat V1 Platform Connectors Heartbeat Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Connectors Heartbeat",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/connectors/status": {
+      "get": {
+        "description": "Real-time heartbeat checking both MCP daemon reachability and account authorization status.",
+        "operationId": "get_connectors_heartbeat_v1_platform_connectors_status_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "verify",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Verify",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Get Connectors Heartbeat V1 Platform Connectors Status Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Connectors Heartbeat",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v1/platform/login/{flow_id}": {
       "get": {
         "operationId": "get_platform_login_status_v1_platform_login__flow_id__get",
@@ -2241,6 +3041,78 @@
           }
         },
         "summary": "Cancel Platform Login",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/login/{flow_id}/image": {
+      "get": {
+        "operationId": "get_platform_login_image_v1_platform_login__flow_id__image_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "flow_id",
+            "required": true,
+            "schema": {
+              "title": "Flow Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Platform Login Image",
         "tags": [
           "platform"
         ]
@@ -2484,6 +3356,985 @@
         ]
       }
     },
+    "/v1/platform/observability/query-families": {
+      "get": {
+        "description": "Return real session evidence corpora, long-term memory records, and query families.",
+        "operationId": "list_observability_query_families_v1_platform_observability_query_families_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Observability Query Families V1 Platform Observability Query Families Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Observability Query Families",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/observability/query-families/{family_id}/refresh": {
+      "post": {
+        "description": "Refresh watermark and bundle version for a query family.",
+        "operationId": "refresh_observability_query_family_v1_platform_observability_query_families__family_id__refresh_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "family_id",
+            "required": true,
+            "schema": {
+              "title": "Family Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Refresh Observability Query Family V1 Platform Observability Query Families  Family Id  Refresh Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Observability Query Family",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/observability/tasks": {
+      "get": {
+        "description": "Return real reliable_tasks + reliable_task_results + task_progress_projection telemetry.",
+        "operationId": "list_observability_tasks_v1_platform_observability_tasks_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "type",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Type"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Observability Tasks V1 Platform Observability Tasks Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Observability Tasks",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/llm-models": {
+      "get": {
+        "operationId": "list_ops_llm_models_v1_platform_ops_llm_models_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Ops Llm Models V1 Platform Ops Llm Models Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Ops Llm Models",
+        "tags": [
+          "platform"
+        ]
+      },
+      "post": {
+        "operationId": "create_ops_llm_model_v1_platform_ops_llm_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMModelUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Create Ops Llm Model V1 Platform Ops Llm Models Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Ops Llm Model",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/llm-models/test": {
+      "post": {
+        "operationId": "test_ops_llm_model_v1_platform_ops_llm_models_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMModelTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Test Ops Llm Model V1 Platform Ops Llm Models Test Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Ops Llm Model",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/llm-models/{model_id}": {
+      "delete": {
+        "operationId": "delete_ops_llm_model_v1_platform_ops_llm_models__model_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Delete Ops Llm Model V1 Platform Ops Llm Models  Model Id  Delete"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Ops Llm Model",
+        "tags": [
+          "platform"
+        ]
+      },
+      "put": {
+        "operationId": "update_ops_llm_model_v1_platform_ops_llm_models__model_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LLMModelUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Update Ops Llm Model V1 Platform Ops Llm Models  Model Id  Put"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Ops Llm Model",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/llm-models/{model_id}/set-default": {
+      "post": {
+        "operationId": "set_default_ops_llm_model_v1_platform_ops_llm_models__model_id__set_default_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "model_id",
+            "required": true,
+            "schema": {
+              "title": "Model Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Set Default Ops Llm Model V1 Platform Ops Llm Models  Model Id  Set Default Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Default Ops Llm Model",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services": {
+      "get": {
+        "operationId": "list_ops_mcp_services_v1_platform_ops_mcp_services_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "verify",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Verify",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response List Ops Mcp Services V1 Platform Ops Mcp Services Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Ops Mcp Services",
+        "tags": [
+          "platform"
+        ]
+      },
+      "post": {
+        "operationId": "create_ops_mcp_service_v1_platform_ops_mcp_services_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServiceUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Create Ops Mcp Service V1 Platform Ops Mcp Services Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/probe": {
+      "post": {
+        "operationId": "probe_ops_mcp_service_v1_platform_ops_mcp_services_probe_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpProbeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Probe Ops Mcp Service V1 Platform Ops Mcp Services Probe Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Probe Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}": {
+      "delete": {
+        "operationId": "delete_ops_mcp_service_v1_platform_ops_mcp_services__service_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Delete Ops Mcp Service V1 Platform Ops Mcp Services  Service Id  Delete"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      },
+      "get": {
+        "operationId": "get_ops_mcp_service_detail_v1_platform_ops_mcp_services__service_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Get Ops Mcp Service Detail V1 Platform Ops Mcp Services  Service Id  Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Ops Mcp Service Detail",
+        "tags": [
+          "platform"
+        ]
+      },
+      "put": {
+        "operationId": "update_ops_mcp_service_v1_platform_ops_mcp_services__service_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpServiceUpsertRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Update Ops Mcp Service V1 Platform Ops Mcp Services  Service Id  Put"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/categories/{category_name}/toggle": {
+      "post": {
+        "operationId": "toggle_ops_mcp_category_v1_platform_ops_mcp_services__service_id__categories__category_name__toggle_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "category_name",
+            "required": true,
+            "schema": {
+              "title": "Category Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpCategoryToggleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Toggle Ops Mcp Category V1 Platform Ops Mcp Services  Service Id  Categories  Category Name  Toggle Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Toggle Ops Mcp Category",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/refresh": {
+      "post": {
+        "operationId": "refresh_ops_mcp_service_v1_platform_ops_mcp_services__service_id__refresh_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Refresh Ops Mcp Service V1 Platform Ops Mcp Services  Service Id  Refresh Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/toggle": {
+      "post": {
+        "operationId": "toggle_ops_mcp_service_v1_platform_ops_mcp_services__service_id__toggle_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToggleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Toggle Ops Mcp Service V1 Platform Ops Mcp Services  Service Id  Toggle Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Toggle Ops Mcp Service",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/tools/batch-toggle": {
+      "post": {
+        "operationId": "batch_toggle_ops_mcp_tools_v1_platform_ops_mcp_services__service_id__tools_batch_toggle_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpBatchToggleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Batch Toggle Ops Mcp Tools V1 Platform Ops Mcp Services  Service Id  Tools Batch Toggle Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Batch Toggle Ops Mcp Tools",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/tools/test": {
+      "post": {
+        "operationId": "test_ops_mcp_tool_v1_platform_ops_mcp_services__service_id__tools_test_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolTestRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Test Ops Mcp Tool V1 Platform Ops Mcp Services  Service Id  Tools Test Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Ops Mcp Tool",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
+    "/v1/platform/ops/mcp-services/{service_id}/tools/{tool_name}/toggle": {
+      "post": {
+        "operationId": "toggle_ops_mcp_tool_v1_platform_ops_mcp_services__service_id__tools__tool_name__toggle_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "service_id",
+            "required": true,
+            "schema": {
+              "title": "Service Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "tool_name",
+            "required": true,
+            "schema": {
+              "title": "Tool Name",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpToolToggleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Toggle Ops Mcp Tool V1 Platform Ops Mcp Services  Service Id  Tools  Tool Name  Toggle Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Toggle Ops Mcp Tool",
+        "tags": [
+          "platform"
+        ]
+      }
+    },
     "/v1/platform/readiness": {
       "get": {
         "operationId": "platform_readiness_v1_platform_readiness_get",
@@ -2628,6 +4479,61 @@
         ]
       }
     },
+    "/v1/search/build-runs/{sessionId}/actions": {
+      "post": {
+        "description": "Single-target retry action for background / build runs (decoupled from SSE).",
+        "operationId": "search_build_run_actions_v1_search_build_runs__sessionId__actions_post",
+        "parameters": [
+          {
+            "description": "会话ID",
+            "in": "path",
+            "name": "sessionId",
+            "required": true,
+            "schema": {
+              "description": "会话ID",
+              "title": "Sessionid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": true,
+                "title": "Payload",
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Build Run Actions",
+        "tags": [
+          "search"
+        ]
+      }
+    },
     "/v1/search/results/{sessionId}": {
       "get": {
         "operationId": "search_results_v1_search_results__sessionId__get",
@@ -2685,6 +4591,24 @@
               "description": "会话ID",
               "title": "Sessionid",
               "type": "string"
+            }
+          },
+          {
+            "description": "可选构建/任务运行ID",
+            "in": "query",
+            "name": "runId",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "可选构建/任务运行ID",
+              "title": "Runid"
             }
           }
         ],
@@ -2959,6 +4883,142 @@
           }
         },
         "summary": "Update Preferences",
+        "tags": [
+          "user"
+        ]
+      }
+    },
+    "/v1/user/preferences/tool-approval": {
+      "get": {
+        "description": "Get per-tool HITL approval preferences (always / ask / never).",
+        "operationId": "get_tool_approval_preferences_v1_user_preferences_tool_approval_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Tool Approval Preferences",
+        "tags": [
+          "user"
+        ]
+      },
+      "put": {
+        "description": "Upsert a tool approval preference (always / ask / never).",
+        "operationId": "put_tool_approval_preference_v1_user_preferences_tool_approval_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-User-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-User-Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Device-Id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Device-Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ToolApprovalPreferencePayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Tool Approval Preference",
         "tags": [
           "user"
         ]

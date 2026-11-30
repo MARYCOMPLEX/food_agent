@@ -200,6 +200,7 @@ export interface PlatformAccount {
   created_at?: string | null
   updated_at?: string | null
   last_login_at?: string | null
+  challenge_url?: string | null
 }
 
 export interface PlatformAccountCreateRequest {
@@ -222,6 +223,7 @@ export interface PlatformLoginFlow {
   provider_subject_id?: string | null
   error_code?: string | null
   error_message?: string | null
+  challenge_url?: string | null
 }
 
 export interface PlatformQrPresentation {

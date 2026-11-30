@@ -116,12 +116,28 @@ class AccountServiceControlPlaneError(RuntimeError):
         self.status_code = status_code
 
 
+def _is_public_challenge_url(value: str) -> bool:
+    raw = str(value or "").strip()
+    if not raw.startswith(("http://", "https://")):
+        return False
+    parsed = urlsplit(raw)
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    return (parsed.hostname or "").lower() in {
+        "verify.meituan.com",
+        "www.dianping.com",
+        "m.dianping.com",
+    }
+
+
 def validate_remote_payload(value: object, path: str = "payload") -> None:
     """Reject secret-bearing keys/assignments recursively."""
 
     if isinstance(value, Mapping):
         for key, item in value.items():
             key_text = str(key)
+            if key_text == "challenge_url" and (item is None or (isinstance(item, str) and _is_public_challenge_url(item))):
+                continue
             if _SECRET_KEY.search(key_text):
                 raise RemotePayloadRejected(f"{path} contains forbidden field {key_text!r}")
             validate_remote_payload(item, f"{path}.{key_text}")
@@ -133,6 +149,8 @@ def validate_remote_payload(value: object, path: str = "payload") -> None:
     if isinstance(value, (bytes, bytearray, memoryview)):
         raise RemotePayloadRejected(f"{path} must not contain binary material")
     if isinstance(value, str) and _SECRET_ASSIGNMENT.search(value):
+        if _is_public_challenge_url(value) or "https://verify.meituan.com/" in value:
+            return
         raise RemotePayloadRejected(f"{path} appears to contain secret material")
 
 
@@ -140,16 +158,23 @@ def sanitize_remote_payload(value: object) -> object:
     """Return a JSON-safe projection with secret-shaped values removed."""
 
     if isinstance(value, Mapping):
-        return {
-            str(key): sanitize_remote_payload(item)
-            for key, item in value.items()
-            if not _SECRET_KEY.search(str(key))
-        }
+        out: dict[str, object] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if key_str == "challenge_url" and (item is None or (isinstance(item, str) and _is_public_challenge_url(item))):
+                out[key_str] = item
+                continue
+            if _SECRET_KEY.search(key_str):
+                continue
+            out[key_str] = sanitize_remote_payload(item)
+        return out
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return [sanitize_remote_payload(item) for item in value]
     if isinstance(value, (bytes, bytearray, memoryview)):
         return "[REDACTED]"
     if isinstance(value, str) and _SECRET_ASSIGNMENT.search(value):
+        if _is_public_challenge_url(value) or "https://verify.meituan.com/" in value:
+            return value
         return "[REDACTED]"
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
@@ -293,11 +318,17 @@ class RemoteAccountProjection(_RemoteModel):
     health: str
     session_version: int | None = None
     provider_subject_ref: str | None = None
+    challenge_url: str | None = None
 
     @field_validator("account_ref", "provider_subject_ref")
     @classmethod
     def _references(cls, value: str | None, info: Any) -> str | None:
         return None if value is None else _validate_ref(value, info.field_name)
+
+    @field_validator("challenge_url")
+    @classmethod
+    def _challenge_url(cls, value: str | None, info: Any) -> str | None:
+        return None if value is None else str(_validate_url(value, info.field_name))
 
 
 class RemoteLoginFlowProjection(_RemoteModel):
@@ -313,6 +344,7 @@ class RemoteLoginFlowProjection(_RemoteModel):
     provider_subject_ref: str | None = None
     error_code: RemoteErrorCategory | None = None
     error_message: str | None = None
+    challenge_url: str | None = None
 
     @field_validator("error_message")
     @classmethod
@@ -320,6 +352,11 @@ class RemoteLoginFlowProjection(_RemoteModel):
         if value is not None:
             validate_remote_payload(value, "error_message")
         return value
+
+    @field_validator("challenge_url")
+    @classmethod
+    def _challenge_url(cls, value: str | None, info: Any) -> str | None:
+        return None if value is None else str(_validate_url(value, info.field_name))
 
     @field_validator("account_ref", "flow_id", "provider_subject_ref")
     @classmethod

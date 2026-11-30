@@ -137,7 +137,7 @@ export const ManusThoughtCard: React.FC<ManusThoughtCardProps> = ({
 
           {isRunning ? (
             <Tag
-              bordered={false}
+              variant="filled"
               style={{
                 background: '#dbeafe',
                 color: '#1d4ed8',
@@ -155,7 +155,7 @@ export const ManusThoughtCard: React.FC<ManusThoughtCardProps> = ({
             </Tag>
           ) : (
             <Tag
-              bordered={false}
+              variant="filled"
               style={{
                 background: completedSteps > 0 ? '#ecfdf5' : '#f1f5f9',
                 color: completedSteps > 0 ? '#047857' : '#64748b',

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import time
 from collections.abc import Mapping
+from contextlib import suppress
 from copy import deepcopy
+from dataclasses import is_dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from food_agent.contracts import (
@@ -14,6 +17,12 @@ from food_agent.contracts import (
     ContextMessage,
     RecommendationSnapshot,
     ResearchContextSnapshot,
+    create_conversational_llm,
+    extract_structured_evidence_and_controversies,
+    get_session_corpus_runtime,
+    get_user_memory_runtime,
+    note_platform_challenge,
+    record_runtime_metric_event,
 )
 from food_agent.observability.metrics import (
     search_duration_seconds,
@@ -21,6 +30,7 @@ from food_agent.observability.metrics import (
     search_started_total,
 )
 from food_agent.research.adaptive.food_workflow import AdaptiveFoodResearchWorkflow
+from food_agent.research.session_corpus import append_execution_to_session_corpus
 from food_agent.schemas import ConversationContext, XHSFoodResponse
 
 if TYPE_CHECKING:
@@ -44,6 +54,203 @@ GREETING_REGEX = re.compile(
     r"^(hi|hello|hey|halo|yo|hihi|你好|您好|哈喽|嗨|在吗|在不在|你是谁|你能做什么|你有什么功能|介绍一下自己|介绍自己|帮助|help|说明|早上好|中午好|下午好|晚上好|早|晚安|谢谢|多谢|感谢|thx|thanks|thank you|哈哈|好的|收到|知道了|拜拜|再见|bye|ok)[~！!？?，,。\s呀啊吧啦呢第几版]*$",
     re.IGNORECASE,
 )
+
+_MEMORY_RECALL_CUES_RE = re.compile(
+    r"(?:之前|上次|过往|以前|搜过|查过|收藏|存过|吃过|去过|我平时|按我口味|按我的口味|根据我的偏好|历史记录|那家店)"
+)
+_DINING_RECOMMEND_RE = re.compile(
+    r"(?:推荐|聚餐|聚会|吃哪家|哪家好|有什么店|几家店|好店|宝藏小店|约会|宴请|夜宵|早茶|火锅|烧烤|面馆|烤肉|本帮菜|苏帮菜|川菜|湘菜|粤菜|日料|小吃|探店)"
+)
+_SOCIAL_STICKER_RE = re.compile(
+    r"\[(?:[a-zA-Z0-9_\u4e00-\u9fa5]{1,8}?R|doge|喵喵|笑哭|偷笑|捂脸|害羞|色|赞|心|派对|礼花|烟花|火|打卡|种草|拔草|叹气|汗|晕|抓狂|鼓掌|抱拳|握手|比心|玫瑰|吃瓜|旺柴|斜眼笑|破涕为笑|苦涩|裂开|666)\]",
+    re.IGNORECASE,
+)
+
+
+def _clean_inline_social_text(raw: Any) -> str:
+    if not raw:
+        return ""
+    text = str(raw)
+    text = _SOCIAL_STICKER_RE.sub("", text)
+    text = re.sub(r"\[[^\][\s]{1,6}R\]", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def _normalize_markdown_summary(raw: str) -> str:
+    """Normalize LLM or workflow summary into clean CommonMark Markdown."""
+    if not raw:
+        return ""
+    text = str(raw).replace("\r\n", "\n").replace("\r", "\n")
+    text = _SOCIAL_STICKER_RE.sub("", text)
+    text = re.sub(r"\[[^\][\s]{1,6}R\]", "", text)
+    text = re.sub(r"，?补充\s*0\s*份结构化店铺资料[（(]partial[)）]", "（基于真实食客评论实证核验）", text, flags=re.IGNORECASE)
+    text = re.sub(r"[（(](?:partial|ok|degraded|complete)[)）]", "", text, flags=re.IGNORECASE)
+    # Repair inline Markdown list items or blockquotes that lost line breaks
+    text = re.sub(r"([。！？；：.!?;）)])[ \t]+(-\s+\*\*)", r"\1\n\n\2", text)
+    text = re.sub(r"([。！？.!?;])[ \t]+(>\s+)", r"\1\n\n\2", text)
+    # Ensure a blank line before the first list item or blockquote after a normal paragraph
+    text = re.sub(
+        r"^(?![ \t]*(?:[-*+]|\d+\.|>)[ \t])(.+)\n([ \t]*(?:[-*+]|\d+\.|>)[ \t]+)",
+        r"\1\n\n\2",
+        text,
+        flags=re.MULTILINE,
+    )
+    # Clean double punctuation artifacts
+    text = re.sub(r"。[；;]", "；", text)
+    text = re.sub(r"。[，,]", "，", text)
+    text = re.sub(r"[；;]{2,}", "；", text)
+    text = re.sub(r"。{2,}", "。", text)
+    text = re.sub(r"[ \t]+\n", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _is_complete_markdown_summary(text: str) -> bool:
+    stripped = (text or "").strip()
+    if len(stripped) < 24:
+        return False
+    # Reject mid-token / unclosed-parenthesis truncations caused by stream timeout
+    if stripped.endswith(("（", "(", "- **", "**", "｜", "：", "-")):
+        return False
+    if stripped.count("（") > stripped.count("）") or stripped.count("(") > stripped.count(")"):
+        return False
+    return True
+
+
+def _build_markdown_research_summary(
+    *,
+    recommendations: list[Any],
+    note_cnt: int,
+    comm_cnt: int,
+    dp_cnt: int,
+    dp_has_challenge: bool,
+    corpus_reused: bool,
+    ext_xhs_crawled: bool,
+    controversies: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+) -> str:
+    """Deterministic, structured Markdown summary when LLM streaming is unavailable or times out."""
+    rec_total = len(recommendations)
+    if corpus_reused and ext_xhs_crawled:
+        lead = f"结合前序会话记忆复用与小红书实时补采（共关联 **{comm_cnt} 条**食客评论），交叉核验筛出 **{rec_total} 家**口碑候选店"
+    elif corpus_reused:
+        lead = f"基于当前会话已核验的真实食客评论语料二次精排，筛出 **{rec_total} 家**契合需求的候选店"
+    elif note_cnt > 0 or comm_cnt > 0:
+        lead = f"从小红书实时采集的 **{note_cnt} 篇**笔记、**{comm_cnt} 条**真实食客评论中交叉核验，筛出 **{rec_total} 家**口碑候选店"
+    else:
+        lead = f"基于跨平台真实食客评价交叉核验，共筛出 **{rec_total} 家**口碑候选店"
+
+    if dp_cnt > 0 and dp_has_challenge and dp_cnt < rec_total:
+        dp_clause = f"大众点评已从核验库补全其中 **{dp_cnt} 家**门店的权威评分与价格，其余候选展示小红书真实食客口碑。"
+    elif dp_cnt > 0:
+        dp_clause = f"大众点评已补全 **{dp_cnt} 家**门店的权威评分、人均价格、地址与实拍。"
+    else:
+        dp_clause = "大众点评当前待完成登录或安全验证，暂展示小红书真实食客评论核验结果。"
+
+    overview = f"{lead}；{dp_clause}"
+
+    # Keep local/in-district candidates ahead of cross-district candidates
+    def _sort_key(idx_and_rec: tuple[int, Any]) -> tuple[int, int]:
+        i, r = idx_and_rec
+        ev_s = r.evidence_summary if isinstance(getattr(r, "evidence_summary", None), dict) else {}
+        is_cross = 1 if str(ev_s.get("crossDistrictLabel") or "").strip() else 0
+        return (is_cross, i)
+
+    ordered = [r for _, r in sorted(enumerate(recommendations), key=_sort_key)]
+    bullet_lines: list[str] = []
+    for rec in ordered[:5]:
+        sp = rec.shop_profile if isinstance(getattr(rec, "shop_profile", None), dict) else {}
+        ev_sum = rec.evidence_summary if isinstance(getattr(rec, "evidence_summary", None), dict) else {}
+        cross_label = _clean_inline_social_text(ev_sum.get("crossDistrictLabel"))
+
+        meta_bits: list[str] = []
+        if cross_label:
+            meta_bits.append(cross_label)
+        region_raw = _clean_inline_social_text(
+            sp.get("region") or sp.get("business_area") or getattr(rec, "location", "") or sp.get("address")
+        )
+        if region_raw and region_raw not in cross_label:
+            short_region = region_raw if len(region_raw) <= 18 else f"{region_raw[:17]}…"
+            meta_bits.append(short_region)
+
+        rating_candidates = (getattr(rec, "rating", None), sp.get("rating"), sp.get("score"), getattr(rec, "score", None))
+        valid_rating: float | None = None
+        for rc in rating_candidates:
+            if isinstance(rc, (int, float)) and 1.2 < float(rc) <= 5.0:
+                valid_rating = round(float(rc), 1)
+                break
+
+        price_raw = (
+            getattr(rec, "average_price", None)
+            or sp.get("average_price")
+            or sp.get("cost_per_person")
+            or sp.get("price")
+        )
+        price_clean = ""
+        if price_raw is not None:
+            p_txt = re.sub(r"^[¥￥]\s*", "", str(price_raw).strip())
+            p_txt = re.sub(r"/人$", "", p_txt).strip()
+            if p_txt and p_txt not in {"0", "0.0", "None", "null"}:
+                price_clean = f"人均 ¥{p_txt}"
+
+        score_price_bits = []
+        if valid_rating is not None:
+            score_price_bits.append(f"★ {valid_rating}")
+        if price_clean:
+            score_price_bits.append(price_clean)
+        if score_price_bits:
+            meta_bits.append(" · ".join(score_price_bits))
+
+        dishes_raw: list[str] = []
+        for d in (sp.get("recommended_dishes") or ()):
+            d_name = _clean_inline_social_text(d.get("name") if isinstance(d, dict) else d)
+            if d_name and d_name not in dishes_raw:
+                dishes_raw.append(d_name)
+        for m in (getattr(rec, "must_try", None) or ()):
+            m_name = _clean_inline_social_text(getattr(m, "name", None) if not isinstance(m, dict) else m.get("name"))
+            if m_name and m_name not in dishes_raw:
+                dishes_raw.append(m_name)
+
+        pro_text = ""
+        for p in (getattr(rec, "pros", None) or getattr(rec, "features", None) or ()):
+            cleaned_p = _clean_inline_social_text(p).rstrip("。；;，,！!")
+            if cleaned_p and cleaned_p != rec.name:
+                pro_text = cleaned_p if len(cleaned_p) <= 44 else f"{cleaned_p[:43]}…"
+                break
+
+        desc_parts: list[str] = []
+        if pro_text:
+            desc_parts.append(pro_text)
+        if dishes_raw:
+            dish_str = "、".join(dishes_raw[:3])
+            if not pro_text or dish_str not in pro_text:
+                desc_parts.append(f"推荐菜：{dish_str}")
+        desc = "；".join(desc_parts) if desc_parts else "小红书真实食客评论提名候选门店"
+
+        meta_str = f"（{'｜'.join(meta_bits)}）" if meta_bits else ""
+        bullet_lines.append(f"- **{_clean_inline_social_text(rec.name) or rec.name}**{meta_str}：{desc}")
+
+    sections = [overview]
+    if bullet_lines:
+        sections.append("\n".join(bullet_lines))
+
+    ctr_snippets: list[str] = []
+    for ctr in (controversies or ())[:2]:
+        if not isinstance(ctr, Mapping):
+            continue
+        topic = _clean_inline_social_text(ctr.get("topic") or ctr.get("title")).rstrip("。；;：:")
+        c_sum = _clean_inline_social_text(ctr.get("summary") or ctr.get("description")).rstrip("。；;")
+        if topic and c_sum and topic not in c_sum:
+            snippet = f"{topic}（{c_sum[:48]}{'…' if len(c_sum) > 48 else ''}）"
+        else:
+            raw_c = c_sum or topic
+            snippet = f"{raw_c[:54]}{'…' if len(raw_c) > 54 else ''}" if raw_c else ""
+        if snippet:
+            ctr_snippets.append(snippet)
+    if ctr_snippets:
+        sections.append(f"> **口碑分歧提醒**：{'；'.join(ctr_snippets)}。可点击下方卡片或分歧面板查看正反评价原声。")
+
+    return _normalize_markdown_summary("\n\n".join(sections))
 
 INTENT_CLASSIFY_SYSTEM_PROMPT = """你是一个智能美食助手的意图分流器。
 请根据用户的最新输入和之前的对话历史，判断该输入应该进入哪个处理分支：
@@ -129,6 +336,8 @@ class XHSFoodOrchestrator:
                     if m.get("content") not in existing_contents:
                         self._context.conversation_history.append(m)
             self._context.last_recommendations.update(recommendations)
+            if snapshot.turn_count:
+                self._context.turn_count = max(self._context.turn_count, snapshot.turn_count)
             if snapshot.target_city:
                 self._context.target_city = snapshot.target_city
             if snapshot.last_summary:
@@ -161,12 +370,56 @@ class XHSFoodOrchestrator:
         ):
             return "chat"
 
-        # Model-based classification for longer / ambiguous queries
+        # Cross-session personal recall / favorites / long-term preference cues
+        # must enter research mode so `user.memory_search` can retrieve historical records.
+        if _MEMORY_RECALL_CUES_RE.search(clean_text):
+            subj_early = str(getattr(self._context, "subject_key", "") or "").strip()
+            sid_early = str(getattr(self._context, "session_id", "") or "").strip()
+            if subj_early and not self._context.target_city:
+                with suppress(Exception):
+                    um_early = await get_user_memory_runtime().load_user_memory_context(
+                        subj_early,
+                        session_id=sid_early or None,
+                    )
+                    if um_early.get("home_city"):
+                        self._context.target_city = str(um_early["home_city"])
+            return "research"
+
+        # When this session already has an accumulated dining corpus (Turn 2+),
+        # non-greeting inputs enter the unified Agentic InvestigationLoop so the
+        # Planner & Critic autonomously decide whether to invoke `session.corpus_search`,
+        # `session.shop_dossier`, live `notes.search`, or a hybrid combination.
+        sid = str(getattr(self._context, "session_id", "") or "").strip()
+        if sid:
+            with suppress(Exception):
+                corpus = await get_session_corpus_runtime().load(sid)
+                if corpus is not None and corpus.has_evidence:
+                    return "research"
+
+        # When the user has long-term B3 memory (e.g., home_city / favorites / preferences)
+        # and asks for store recommendations without repeating their city name, route directly
+        # to research mode using their remembered home_city!
+        subj = str(getattr(self._context, "subject_key", "") or "").strip()
+        if subj and _DINING_RECOMMEND_RE.search(clean_text):
+            with suppress(Exception):
+                um_ctx = await get_user_memory_runtime().load_user_memory_context(
+                    subj,
+                    session_id=sid or None,
+                )
+                if um_ctx.get("available") and (
+                    um_ctx.get("home_city")
+                    or um_ctx.get("favorite_shops")
+                    or um_ctx.get("taste_preferences")
+                ):
+                    if um_ctx.get("home_city") and not self._context.target_city:
+                        self._context.target_city = str(um_ctx["home_city"])
+                    return "research"
+
+        # Model-based classification for Turn 1 / non-corpus queries
         try:
-            from food_agent.services.llm_service import LLMService
             from langchain_core.messages import HumanMessage, SystemMessage
 
-            llm = self._llm_service or LLMService()
+            llm = self._llm_service or create_conversational_llm()
             history_text = self._context.get_history_for_llm(max_turns=3)
             prompt = (
                 f"会话历史:\n{history_text}\n\n当前用户输入: {user_input}"
@@ -197,14 +450,34 @@ class XHSFoodOrchestrator:
         return "research"
 
     async def _handle_conversational(self, user_input: str) -> XHSFoodResponse:
-        from food_agent.services.llm_service import LLMService
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
         self._context.add_user_message(user_input)
         self._context.turn_count += 1
+        sid = str(getattr(self._context, "session_id", "") or "").strip()
+        subj = str(getattr(self._context, "subject_key", "") or "").strip()
+        mem_hint = ""
+        if sid or subj:
+            with suppress(Exception):
+                mem_rt = get_user_memory_runtime()
+                if sid:
+                    await mem_rt.record_turn_and_extract_memories(
+                        subject_ref=subj or None,
+                        session_id=sid,
+                        role="user",
+                        content=user_input,
+                        target_city=self._context.target_city,
+                        turn_index=max(1, self._context.turn_count),
+                    )
+                um = await mem_rt.load_user_memory_context(subj or None, session_id=sid or None)
+                if um.get("available"):
+                    mem_hint = (
+                        f"\n\n【已知用户长期记忆】常驻城市：{um.get('home_city') or '未设'}｜"
+                        f"忌口约束：{um.get('hard_constraints')}｜长期偏好：{um.get('taste_preferences')}"
+                    )
 
-        llm = self._llm_service or LLMService()
-        messages = [SystemMessage(content=CHAT_SYSTEM_PROMPT)]
+        llm = self._llm_service or create_conversational_llm()
+        messages = [SystemMessage(content=CHAT_SYSTEM_PROMPT + mem_hint)]
 
         # Include recent conversation turns for context continuity
         for msg in self._context.conversation_history[-7:-1]:
@@ -241,18 +514,38 @@ class XHSFoodOrchestrator:
         user_input: str,
         emitter: SearchEventEmitter,
     ) -> XHSFoodResponse:
-        from food_agent.services.llm_service import LLMService
         from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
-        emitter._step_projection.reset()
-        emitter._completed = False
+        if hasattr(emitter, "clear_steps"):
+            emitter.clear_steps()
         await emitter.emit_progress("thinking", {"message": "正在为您组织回答..."})
 
         self._context.add_user_message(user_input)
         self._context.turn_count += 1
+        sid = str(getattr(self._context, "session_id", "") or "").strip()
+        subj = str(getattr(self._context, "subject_key", "") or "").strip()
+        mem_hint = ""
+        if sid or subj:
+            with suppress(Exception):
+                mem_rt = get_user_memory_runtime()
+                if sid:
+                    await mem_rt.record_turn_and_extract_memories(
+                        subject_ref=subj or None,
+                        session_id=sid,
+                        role="user",
+                        content=user_input,
+                        target_city=self._context.target_city,
+                        turn_index=max(1, self._context.turn_count),
+                    )
+                um = await mem_rt.load_user_memory_context(subj or None, session_id=sid or None)
+                if um.get("available"):
+                    mem_hint = (
+                        f"\n\n【已知用户长期记忆】常驻城市：{um.get('home_city') or '未设'}｜"
+                        f"忌口约束：{um.get('hard_constraints')}｜长期偏好：{um.get('taste_preferences')}"
+                    )
 
-        llm = self._llm_service or LLMService()
-        messages = [SystemMessage(content=CHAT_SYSTEM_PROMPT)]
+        llm = self._llm_service or create_conversational_llm()
+        messages = [SystemMessage(content=CHAT_SYSTEM_PROMPT + mem_hint)]
 
         for msg in self._context.conversation_history[-7:-1]:
             role = msg.get("role")
@@ -322,6 +615,16 @@ class XHSFoodOrchestrator:
             self._context,
             tool_context=tool_context,
         )
+        sid = str(getattr(self._context, "session_id", "") or "").strip()
+        if sid:
+            with suppress(Exception):
+                await append_execution_to_session_corpus(
+                    sid,
+                    user_input,
+                    self._context,
+                    execution,
+                    semantic_candidates=getattr(execution, "semantic_candidates", ()),
+                )
         return execution.response
 
     async def search(self, user_input: str) -> XHSFoodResponse:
@@ -336,6 +639,7 @@ class XHSFoodOrchestrator:
         tool_context: AgentToolExecutionContext | None = None,
     ) -> None:
         search_started_total.inc()
+        record_runtime_metric_event({"kind": "search_started", "count": 1})
         started = time.perf_counter()
         outcome = "error"
         try:
@@ -347,11 +651,53 @@ class XHSFoodOrchestrator:
                 return
 
             emitter.init_steps(user_input)
+            live_stage = 1
+
             async def progress_sink(payload: Mapping[str, Any]) -> None:
+                nonlocal live_stage
                 kind = str(payload.get("kind", "progress"))
+                if kind == "workflow_stage":
+                    stage = str(payload.get("stage") or "")
+                    if stage in {"intent_planned", "xhs_collecting"} and live_stage < 2:
+                        live_stage = 2
+                        await emitter.step_done("step1", "意图与检索工具规划完成")
+                        await emitter.step_start("step2", "执行证据检索（会话记忆复用 / 小红书评论采集）...")
+                    elif stage == "evidence_analyzing" and live_stage < 3:
+                        if live_stage < 2:
+                            await emitter.step_done("step1", "意图与检索工具规划完成")
+                        live_stage = 3
+                        await emitter.step_done("step2", "已完成评论与会话证据检索")
+                        await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
+                    elif stage == "dianping_enriching" and live_stage < 5:
+                        if live_stage < 2:
+                            await emitter.step_done("step1", "意图与检索工具规划完成")
+                        if live_stage < 3:
+                            await emitter.step_done("step2", "已完成评论与会话证据检索")
+                        live_stage = 5
+                        await emitter.step_done("step3", "已完成候选店铺线索提取")
+                        await emitter.step_done("step4", "已完成初步证据登记与合并")
+                        await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+                    return
+                if kind == "tool_item":
+                    item_step = str(payload.get("step") or "")
+                    if item_step == "step2" and live_stage < 2:
+                        live_stage = 2
+                        await emitter.step_done("step1", "意图与检索工具规划完成")
+                        await emitter.step_start("step2", "执行证据检索（会话记忆复用 / 小红书评论采集）...")
+                    elif item_step == "step5" and live_stage < 5:
+                        if live_stage < 2:
+                            await emitter.step_done("step1", "意图与检索工具规划完成")
+                        if live_stage < 3:
+                            await emitter.step_done("step2", "已完成评论与会话证据检索")
+                        live_stage = 5
+                        await emitter.step_done("step3", "已完成候选店铺线索提取")
+                        await emitter.step_done("step4", "已完成初步证据登记与合并")
+                        await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+                    await emitter.emit_progress("tool_item", dict(payload))
+                    return
                 await emitter.emit_progress(kind, dict(payload))
 
-            await emitter.step_start("step1", "结合完整会话解析研究意图...")
+            await emitter.step_start("step1", "结合完整会话理解意图并规划工具...")
             execution = await self._workflow.execute(
                 user_input,
                 self._context,
@@ -359,43 +705,346 @@ class XHSFoodOrchestrator:
                 progress_sink=progress_sink,
             )
             response = execution.response
+            sid = str(getattr(self._context, "session_id", "") or "").strip()
+            if sid:
+                with suppress(Exception):
+                    await append_execution_to_session_corpus(
+                        sid,
+                        user_input,
+                        self._context,
+                        execution,
+                        semantic_candidates=getattr(execution, "semantic_candidates", ()),
+                    )
+            run = execution.run
+            planner_gaps = [
+                g
+                for g in (run.gaps or ())
+                if str(getattr(g, "operation", "") or "").lower() == "planner"
+                and str(getattr(g, "code", "") or "").lower() != "plan_action_limit"
+            ]
+            if planner_gaps and not run.notes and not response.recommendations and not run.profiles:
+                raw_reason = str(getattr(planner_gaps[0], "message", "") or "模型规划输出解析失败")
+                planner_error_msg = (
+                    "研究规划模型输出被截断或格式异常，请检查模型最大输出 Token 配置后重试"
+                    if "valid structured json" in raw_reason.lower()
+                    else f"研究规划阶段异常: {raw_reason}"
+                )
+                await emitter.step_error("step1", planner_error_msg)
+                if response.summary:
+                    chunk_size = 12
+                    for i in range(0, len(response.summary), chunk_size):
+                        await emitter.emit_chunk(response.summary[i : i + chunk_size])
+                        await asyncio.sleep(0.01)
+                await emitter.emit_result(
+                    response.summary,
+                    0,
+                    response.filtered_count,
+                    restaurants=[],
+                )
+                await emitter.emit_error(planner_error_msg)
+                self._record_response(response)
+                return
+
             if execution.intent is not None:
                 await emitter.step_done("step1", "意图解析完成", {"intent": execution.intent.to_dict()})
-            else:
+            elif live_stage < 2:
                 await emitter.step_done("step1", "意图解析完成")
-            run = execution.run
-            await emitter.step_start("step2", "采集小红书笔记及完整评论...")
-            if run.notes:
+            rmeta = response.research_metadata if isinstance(response.research_metadata, dict) else {}
+            corpus_reused = bool(rmeta.get("corpusReused"))
+            ext_xhs_crawled = bool(rmeta.get("externalXhsCrawled"))
+            if ext_xhs_crawled and run.notes:
+                record_runtime_metric_event(
+                    {"kind": "xhs_notes_local", "phase": "search", "count": len(run.notes)}
+                )
+            if live_stage < 2:
+                await emitter.step_start("step2", "执行证据检索...")
+            if corpus_reused and ext_xhs_crawled:
+                comment_count = sum(len(note.comments) for note in (run.notes or ()))
+                await emitter.step_done(
+                    "step2",
+                    f"已融合会话记忆复用与实时增量补采（共关联 {comment_count} 条评论线索）",
+                )
+            elif corpus_reused:
+                comment_count = sum(len(note.comments) for note in (run.notes or ()))
+                await emitter.step_done(
+                    "step2",
+                    f"已从会话记忆库直接复用 {comment_count or len(response.recommendations)} 条契合评论与门店线索",
+                )
+            elif run.notes:
                 comment_count = sum(len(note.comments) for note in run.notes)
                 if comment_count > 0:
                     await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记、{comment_count} 条评论")
                 else:
                     await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记")
+            elif response.recommendations or run.profiles:
+                await emitter.step_done("step2", "已完成跨平台候选检索")
             else:
-                await emitter.step_error("step2", "未获得可分析的笔记或评论证据")
-            await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
+                xhs_gaps = [
+                    g
+                    for g in (run.gaps or ())
+                    if any(
+                        kw in f"{getattr(g, 'source', '')} {getattr(g, 'operation', '')}".lower()
+                        for kw in ("xhs", "notes.", "comments.")
+                    )
+                ]
+                if xhs_gaps and getattr(xhs_gaps[0], "message", None):
+                    await emitter.step_error("step2", f"小红书检索异常: {xhs_gaps[0].message}")
+                else:
+                    await emitter.step_error("step2", "未获得可分析的笔记或评论证据")
+            if live_stage < 3:
+                await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
             await emitter.step_done("step3", f"识别到 {len(response.recommendations)} 家候选店铺")
-            await emitter.step_start("step4", "登记评论证据并合并候选...")
-            await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
-            if run.profiles:
-                await emitter.step_done("step5", f"写入 {len(run.profiles)} 份店铺档案")
+            if live_stage < 5:
+                await emitter.step_start("step4", "登记评论证据并合并候选...")
+            if run.evidence_refs:
+                await emitter.step_done("step4", f"已登记 {len(run.evidence_refs)} 条证据并合并候选")
             else:
-                await emitter.step_done("step5", "大众点评需滑动验证，已基于笔记事实构建店铺档案")
+                await emitter.step_done("step4", "已完成候选证据登记与合并")
+            if live_stage < 5:
+                await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+            if run.profiles:
+                await emitter.step_done("step5", f"已补充 {len(run.profiles)} 家门店大众点评实拍、价格与评分档案")
+            else:
+                dp_gaps = [
+                    g
+                    for g in (run.gaps or ())
+                    if "dianping" in str(g.source or "").lower()
+                    or "dianping" in str(g.operation or "").lower()
+                    or "dianping" in str(g.code or "").lower()
+                ]
+                has_challenge = any(
+                    any(
+                        kw in f"{g.code or ''} {g.message or ''}".lower()
+                        for kw in (
+                            "verify",
+                            "captcha",
+                            "slider",
+                            "challenge",
+                            "auth",
+                            "验证",
+                            "滑块",
+                            "扫码",
+                            "登录",
+                            "risk",
+                        )
+                    )
+                    for g in dp_gaps
+                )
+                if has_challenge:
+                    note_platform_challenge("dianping")
+                if has_challenge and response.recommendations:
+                    await emitter.step_error(
+                        "step5",
+                        "大众点评需完成扫码或安全验证，暂未能补充门店图片、人均价格、评分与详细地址（请点击左下角「点评」验证后重试）",
+                    )
+                elif dp_gaps and response.recommendations:
+                    await emitter.step_error(
+                        "step5",
+                        "大众点评门店详情暂未连通，当前仅展示从小红书评论中筛选的候选店名与口碑",
+                    )
+                elif not response.recommendations and not run.notes:
+                    await emitter.step_done("step5", "无候选店铺需补充结构化资料")
+                else:
+                    await emitter.step_done("step5", "已完成候选店铺资料核对")
             await emitter.step_start("step6", "生成研究结果...")
             for recommendation in response.recommendations:
                 await emitter.emit_restaurant(recommendation.to_dict())
-            step6_label = f"已完成探店综合调研，输出 {len(response.recommendations)} 家推荐" if response.recommendations else "已完成探店综合调研与分析"
-            await emitter.step_done("step6", step6_label)
-            if response.summary:
-                chunk_size = 12
-                for i in range(0, len(response.summary), chunk_size):
-                    await emitter.emit_chunk(response.summary[i : i + chunk_size])
+                await asyncio.sleep(0.02)
+
+            restaurants_dicts = [r.to_dict() for r in response.recommendations]
+            notes_dicts: list[dict[str, Any]] = []
+            for n_item in (run.notes or ()):
+                n_comms = [
+                    {
+                        "id": str(getattr(c, "id", "") or ""),
+                        "content": str(getattr(c, "content", "") or ""),
+                    }
+                    for c in (getattr(n_item, "comments", None) or ())
+                ]
+                notes_dicts.append(
+                    {
+                        "id": str(getattr(n_item, "id", "") or ""),
+                        "title": str(getattr(n_item, "title", "") or ""),
+                        "comments": n_comms,
+                    }
+                )
+            ev_items, ctr_items = extract_structured_evidence_and_controversies(
+                restaurants_dicts,
+                notes=notes_dicts,
+            )
+
+            note_cnt = len(run.notes or ())
+            comm_cnt = sum(len(n.comments) for n in (run.notes or ()))
+            dp_cnt = len(run.profiles or ())
+            dp_gaps_all = [
+                g
+                for g in (run.gaps or ())
+                if "dianping" in f"{g.source or ''} {g.operation or ''} {g.code or ''}".lower()
+            ]
+            dp_has_challenge = any(
+                any(
+                    kw in f"{g.code or ''} {g.message or ''}".lower()
+                    for kw in ("challenge", "verify", "auth", "验证", "扫码", "登录")
+                )
+                for g in dp_gaps_all
+            )
+
+            streamed_summary = ""
+            emitted_partial = False
+            final_summary = _normalize_markdown_summary(response.summary)
+
+            if response.recommendations and response.status != "error":
+                fallback_markdown = _build_markdown_research_summary(
+                    recommendations=list(response.recommendations),
+                    note_cnt=note_cnt,
+                    comm_cnt=comm_cnt,
+                    dp_cnt=dp_cnt,
+                    dp_has_challenge=dp_has_challenge,
+                    corpus_reused=corpus_reused,
+                    ext_xhs_crawled=ext_xhs_crawled,
+                    controversies=ctr_items,
+                )
+                try:
+                    from langchain_core.messages import HumanMessage, SystemMessage
+
+                    active_synth_llm = self._llm_service
+                    if active_synth_llm is None or not hasattr(active_synth_llm, "astream"):
+                        active_synth_llm = (
+                            create_conversational_llm(prefer_dynamic_config=True)
+                            if self._llm_service is None
+                            else None
+                        )
+                    if active_synth_llm is not None and hasattr(active_synth_llm, "astream"):
+                        retrieval_mode_desc = (
+                            f"Agent 自主复用前序会话记忆语料，并实时增量补采小红书评论（合计关联 {comm_cnt} 条食客评论）"
+                            if (corpus_reused and ext_xhs_crawled)
+                            else "Agent 自主判定前序会话记忆语料充足，零爬虫开销直接从历史评论库二次精排复用"
+                            if corpus_reused
+                            else f"小红书实时采集 {note_cnt} 篇笔记、{comm_cnt} 条真实食客评论"
+                        )
+                        shop_lines: list[str] = []
+                        for idx_r, rec in enumerate(response.recommendations[:6], start=1):
+                            bits = [f"{idx_r}. **{_clean_inline_social_text(rec.name) or rec.name}**"]
+                            ev_sum = rec.evidence_summary if isinstance(rec.evidence_summary, dict) else {}
+                            cross_label = _clean_inline_social_text(ev_sum.get("crossDistrictLabel"))
+                            if cross_label:
+                                bits.append(f"跨区提示：{cross_label}")
+                            if isinstance(rec.rating, (int, float)) and 1.2 < float(rec.rating) <= 5.0:
+                                bits.append(f"大众点评 {round(float(rec.rating), 1)}分")
+                            if rec.average_price:
+                                bits.append(f"人均 ¥{str(rec.average_price).lstrip('¥￥').rstrip('/人')}")
+                            if rec.location:
+                                bits.append(f"地址/商圈：{_clean_inline_social_text(rec.location)}")
+                            if rec.pros:
+                                clean_pros = [_clean_inline_social_text(p) for p in rec.pros[:2] if _clean_inline_social_text(p)]
+                                if clean_pros:
+                                    bits.append(f"口碑与招牌：{'；'.join(clean_pros)}")
+                            shop_lines.append("｜".join(bits))
+
+                        ctr_lines: list[str] = []
+                        for ctr in (ctr_items or ())[:2]:
+                            if isinstance(ctr, Mapping):
+                                c_t = _clean_inline_social_text(ctr.get("topic") or ctr.get("title"))
+                                c_s = _clean_inline_social_text(ctr.get("summary") or ctr.get("description"))
+                                if c_t or c_s:
+                                    ctr_lines.append(f"- {c_t}：{c_s}" if (c_t and c_s) else f"- {c_t or c_s}")
+
+                        if dp_cnt > 0 and dp_has_challenge and dp_cnt < len(response.recommendations):
+                            dp_status_note = (
+                                f"大众点评实时接口当前需完成安全验证，已从本地核验库补全 {dp_cnt} 家门店权威评分与价格，"
+                                f"其余候选展示小红书真实食客口碑（请如实说明，切勿为未补全门店编造评分或价格）"
+                            )
+                        elif dp_cnt > 0:
+                            dp_status_note = f"大众点评已补全 {dp_cnt} 家门店权威评分、价格、地址与实拍"
+                        else:
+                            dp_status_note = (
+                                "大众点评当前待完成登录/安全验证，暂未返回价格、评分与门店实拍"
+                                "（请如实简短说明一次，切勿编造价格或评分）"
+                            )
+
+                        human_parts = [
+                            f"用户需求：{user_input}",
+                            f"检索执行方式：{retrieval_mode_desc}",
+                            f"大众点评详情状态：{dp_status_note}",
+                            "核验候选店铺：\n" + "\n".join(shop_lines),
+                        ]
+                        if ctr_lines:
+                            human_parts.append("评价分歧焦点：\n" + "\n".join(ctr_lines))
+
+                        synth_messages = [
+                            SystemMessage(
+                                content=(
+                                    "你是专业的本地美食口碑核验向导。请严格使用标准、排版美观的中文 Markdown 为用户总结探店结论（控制在 160～300 字以内）：\n"
+                                    "1. **导语段**：第一段用 1 句话交代从小红书核验了多少篇笔记与真实食客评论、筛出几家候选店，并说明大众点评门店详情补全情况（关键数字用 `**加粗**`）；\n"
+                                    "2. **精选门店列表**：第一段结束后**必须空一行（两个换行 `\\n\\n`）**，使用标准无序列表逐行展示前 3～5 家核心店铺，格式严格为：\n"
+                                    "   `- **店名**（商圈/区域｜★ 评分 · 人均 ¥xx）：核心食客口碑亮点与推荐菜`\n"
+                                    "   （严格引用已给事实，绝不编造未给出的评分、价格或地址，括号必须成对闭合）；\n"
+                                    "3. **跨区规则**：若某店铺带有“跨区提示”，排在本区推荐之后并在括号内保留该提示；\n"
+                                    "4. **分歧提醒（可选）**：若输入包含显著评价分歧焦点，在列表后空一行用引用块 `> **口碑分歧提醒**：...` 简明提示 1 句；\n"
+                                    "5. 严禁输出内部诊断套话（如“已从评论证据识别”“partial”）或 JSON。"
+                                )
+                            ),
+                            HumanMessage(content="\n".join(human_parts)),
+                        ]
+                        synth_chunks: list[str] = []
+
+                        async def _consume_synth() -> None:
+                            nonlocal emitted_partial
+                            async for token in active_synth_llm.astream(synth_messages):
+                                if token:
+                                    tok_str = str(token)
+                                    synth_chunks.append(tok_str)
+                                    emitted_partial = True
+                                    await emitter.emit_chunk(tok_str)
+
+                        await asyncio.wait_for(_consume_synth(), timeout=42.0)
+                        streamed_summary = "".join(synth_chunks).strip()
+                except Exception as synth_exc:
+                    logger.warning("Streaming research synthesis fallback triggered: %s", synth_exc)
+
+                if _is_complete_markdown_summary(streamed_summary):
+                    final_summary = _normalize_markdown_summary(streamed_summary)
+                else:
+                    final_summary = fallback_markdown
+                    # Only emit fallback chunks when nothing was streamed yet; never splice onto truncated chunks!
+                    if not emitted_partial and final_summary:
+                        chunk_size = 10
+                        for i in range(0, len(final_summary), chunk_size):
+                            await emitter.emit_chunk(final_summary[i : i + chunk_size])
+                            await asyncio.sleep(0.01)
+            elif final_summary:
+                chunk_size = 10
+                for i in range(0, len(final_summary), chunk_size):
+                    await emitter.emit_chunk(final_summary[i : i + chunk_size])
                     await asyncio.sleep(0.01)
+
+            if final_summary and final_summary != response.summary:
+                if hasattr(response, "model_copy"):
+                    response = response.model_copy(update={"summary": final_summary})
+                elif is_dataclass(response):
+                    response = replace(response, summary=final_summary)
+                else:
+                    response.summary = final_summary
+
+            step6_label = (
+                f"已完成探店综合调研，输出 {len(response.recommendations)} 家推荐"
+                if response.recommendations
+                else "已完成探店综合调研与分析"
+            )
+            await emitter.step_done("step6", step6_label)
+
+            emit_kwargs: dict[str, Any] = {}
+            emit_params = inspect.signature(emitter.emit_result).parameters
+            if "evidence" in emit_params:
+                emit_kwargs["evidence"] = ev_items
+            if "controversies" in emit_params:
+                emit_kwargs["controversies"] = ctr_items
             await emitter.emit_result(
                 response.summary,
                 len(response.recommendations),
                 response.filtered_count,
-                restaurants=[r.to_dict() for r in response.recommendations],
+                restaurants=restaurants_dicts,
+                **emit_kwargs,
             )
             if response.status == "error":
                 await emitter.emit_error(response.error_message or response.summary)
@@ -407,13 +1056,26 @@ class XHSFoodOrchestrator:
             logger.exception("adaptive stream failed")
             await emitter.emit_error(str(exc))
         finally:
+            dur = time.perf_counter() - started
             search_finished_total.labels(status=outcome).inc()
-            search_duration_seconds.observe(time.perf_counter() - started)
+            search_duration_seconds.observe(dur)
+            record_runtime_metric_event(
+                {"kind": "search_finished", "status": outcome, "duration": dur}
+            )
 
     def _record_response(self, response: XHSFoodResponse) -> XHSFoodResponse:
         if response.status == "ok":
             names = ", ".join(item.name for item in response.recommendations[:5])
-            summary = response.summary + (f"\n推荐店铺: {names}" if names else "")
+            has_structured_shops = (
+                "\n- " in response.summary
+                or "**" in response.summary
+                or "推荐店铺" in response.summary
+            )
+            summary = (
+                response.summary
+                if has_structured_shops
+                else response.summary + (f"\n推荐店铺: {names}" if names else "")
+            )
         else:
             summary = response.summary or response.error_message or "处理完成"
         self._context.last_summary = summary  # type: ignore[attr-defined]

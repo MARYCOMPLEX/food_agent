@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
+import inspect
 import uuid
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from copy import deepcopy
@@ -22,6 +24,8 @@ from food_agent.contracts import (
     ResearchTaskAdmission,
     ResearchTaskNotFoundError,
     StableResultMapperPort,
+    get_search_session_runtime,
+    get_session_corpus_runtime,
 )
 from food_agent.events import get_emitter
 from food_agent.experience.results import StableResultMapper
@@ -104,55 +108,77 @@ class ResearchTaskFacade:
         if state is None:
             try:
                 state = await self._restore_state_from_storage(session_id)
+            except ResearchTaskNotFoundError:
+                if not history:
+                    raise
+                state = None
             except Exception:
                 state = None
 
         turn_id = (state.get("turn_id") or 1) + 1 if state else ((len(history) // 2 + 1) if history else 2)
-        await search_state.update_state(
-            session_id,
-            status="loading",
-            query=query,
-            turn_id=turn_id,
-        )
+        state_changes: dict[str, Any] = {
+            "status": "loading",
+            "query": query,
+            "turn_id": turn_id,
+        }
+        if isinstance(state, Mapping) and "summary" in state:
+            state_changes["summary"] = ""
+        if isinstance(state, Mapping) and state.get("error") is not None:
+            state_changes["error"] = None
+        await search_state.update_state(session_id, **state_changes)
 
+        resolved_uid = state.get("resolved_user_id") if isinstance(state, Mapping) else None
         try:
             manager = await get_session_manager()
+            add_user_sig = inspect.signature(manager.add_user_message).parameters
             if history:
                 for msg in history:
                     r = str(msg.get("role", "user"))
                     c = str(msg.get("content", ""))
                     if r == "user":
-                        await manager.add_user_message(session_id, c)
+                        if resolved_uid and "user_id" in add_user_sig:
+                            await manager.add_user_message(session_id, c, user_id=resolved_uid)
+                        else:
+                            await manager.add_user_message(session_id, c)
                     elif r == "assistant":
                         await manager.add_assistant_message(session_id, c)
-            await manager.add_user_message(session_id, query)
+            if resolved_uid and "user_id" in add_user_sig:
+                await manager.add_user_message(session_id, query, user_id=resolved_uid)
+            else:
+                await manager.add_user_message(session_id, query)
         except Exception as exc:  # noqa: BLE001 - frozen best-effort policy
             logger.warning(f"add_user_message failed: {exc}")
 
+        with suppress(Exception):
+            await get_search_session_runtime().start_refine_v1_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                query=query,
+            )
+
         # Also restore orchestrator context directly if history is provided
         orchestrator = search_state.get_orchestrator(session_id)
+        orchestrator.context.session_id = session_id
         if history:
             messages = tuple(
                 ContextMessage(role=str(msg["role"]), content=str(msg["content"]))
                 for msg in history
                 if msg.get("role") in {"user", "assistant"}
             )
-            hist_city = orchestrator._context.target_city
+            hist_city = orchestrator.context.target_city
             if not hist_city:
-                for msg in history:
-                    c = str(msg.get("content", ""))
-                    for city_candidate in ("连云港", "北京", "上海", "广州", "深圳", "成都", "杭州", "南京", "武汉", "重庆", "西安", "苏州", "天津", "长沙", "郑州"):
-                        if city_candidate in c:
-                            hist_city = city_candidate
-                            break
-                    if hist_city:
-                        break
+                with suppress(Exception):
+                    from food_agent.services.session_corpus_store import get_session_corpus_store
+
+                    existing_corpus = await get_session_corpus_store().load(session_id)
+                    if existing_corpus is not None and existing_corpus.target_city:
+                        hist_city = existing_corpus.target_city
             orchestrator.restore_context(
                 ResearchContextSnapshot(
                     messages=messages,
                     target_city=hist_city,
                 ),
-                merge=False,
+                merge=True,
             )
 
         emitter = await get_emitter(session_id)
@@ -162,7 +188,15 @@ class ResearchTaskFacade:
             emitter.reset()
 
         self._spawn_run(session_id, query, tool_context)
-        return self._admission(session_id, ResearchOperation.REFINE, turn_id=turn_id)
+        real_task_id: str | None = None
+        with suppress(Exception):
+            real_task_id = await get_search_session_runtime().resolve_session_task_id(session_id)
+        return self._admission(
+            session_id,
+            ResearchOperation.REFINE,
+            turn_id=turn_id,
+            task_id=real_task_id or session_id,
+        )
 
     async def recover(self, session_id: str) -> ContractPayload:
         return await search_tasks.build_recovery_payload(
@@ -207,10 +241,15 @@ class ResearchTaskFacade:
         self._task_spawner(run)
 
     def _admission(
-        self, session_id: str, operation: ResearchOperation, *, turn_id: int
+        self,
+        session_id: str,
+        operation: ResearchOperation,
+        *,
+        turn_id: int,
+        task_id: str | None = None,
     ) -> ResearchTaskAdmission:
         return ResearchTaskAdmission(
-            task_id=session_id,
+            task_id=task_id or session_id,
             session_id=session_id,
             operation=operation,
             stream_ref=f"/v1/search/stream/{session_id}",
@@ -221,15 +260,43 @@ class ResearchTaskFacade:
         storage = await get_user_storage_service()
         first_result = await storage.get_first_search_result(session_id)
         if not first_result:
-            raise ResearchTaskNotFoundError("Session not found")
+            hist_row = None
+            get_hist = getattr(storage, "get_history_by_session", None)
+            if callable(get_hist):
+                with suppress(Exception):
+                    hist_row = await get_hist(session_id)
+            corpus = None
+            with suppress(Exception):
+                corpus = await get_session_corpus_runtime().load(session_id)
+            if hist_row is None and corpus is None:
+                raise ResearchTaskNotFoundError("Session not found")
+            corpus_recs = (
+                list((getattr(corpus, "recommendations", None) or {}).values())
+                if corpus is not None
+                else []
+            )
+            first_result = {
+                "query": str(getattr(hist_row, "query", "") or ""),
+                "restaurants": deepcopy(corpus_recs),
+            }
 
-        all_results = await storage.get_all_search_results(session_id)
+        all_results = (
+            await storage.get_all_search_results(session_id)
+            if callable(getattr(storage, "get_all_search_results", None))
+            else []
+        )
+        latest_restaurants = (
+            all_results[-1].get("restaurants", [])
+            if all_results
+            else first_result.get("restaurants", [])
+        )
         state = await search_state.update_state(
             session_id,
             status="completed",
             query=first_result.get("query", ""),
             turn_id=len(all_results) if all_results else 1,
-            restaurants=first_result.get("restaurants", []),
+            restaurants=latest_restaurants,
+            summary="",
         )
 
         manager = await get_session_manager()

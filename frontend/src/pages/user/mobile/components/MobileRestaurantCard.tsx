@@ -86,33 +86,38 @@ export function MobileRestaurantCard({
       </Flex>
 
       {/* 2. Recommendation Summary */}
-      {rec.summary && (
-        <Typography.Paragraph
-          ellipsis={{ rows: 2 }}
-          style={{
-            margin: '4px 0 8px',
-            fontSize: 13,
-            lineHeight: 1.5,
-            color: '#595959',
-          }}
-        >
-          {rec.summary}
-        </Typography.Paragraph>
-      )}
+      <Typography.Paragraph
+        ellipsis={{ rows: 2 }}
+        style={{
+          margin: '4px 0 8px',
+          fontSize: 13,
+          lineHeight: 1.5,
+          color: '#595959',
+        }}
+      >
+        {rec.summary || (rec.pros && rec.pros[0]) || (profile?.address ? `地址：${profile.address}` : '基于多方平台口碑综合建立的店铺档案')}
+      </Typography.Paragraph>
 
       {/* 3. Tags: Highlights & Warnings */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 10 }}>
-        {rec.highlights?.map((h: string, i: number) => (
-          <Tag key={`h_${i}`} color="success" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
-            {h}
-          </Tag>
-        ))}
-        {rec.warnings?.map((w: string, i: number) => (
-          <Tag key={`w_${i}`} color="warning" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
-            避坑: {w}
-          </Tag>
-        ))}
-      </div>
+      {((rec.highlights && rec.highlights.length > 0) || (rec.warnings && rec.warnings.length > 0) || (rec.features && rec.features.length > 0)) && (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginBottom: 10 }}>
+          {rec.highlights?.map((h: string, i: number) => (
+            <Tag key={`h_${i}`} color="success" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
+              {h}
+            </Tag>
+          ))}
+          {rec.features?.filter((f: string) => !rec.highlights?.includes(f)).slice(0, 3).map((f: string, i: number) => (
+            <Tag key={`f_${i}`} color="cyan" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
+              {f}
+            </Tag>
+          ))}
+          {rec.warnings?.map((w: string, i: number) => (
+            <Tag key={`w_${i}`} color="warning" style={{ margin: 0, fontSize: 11, borderRadius: 4 }}>
+              避坑: {w}
+            </Tag>
+          ))}
+        </div>
+      )}
 
       {/* 4. Action Row */}
       <Flex justify="space-between" align="center" style={{ borderTop: '1px solid #f5f5f5', paddingTop: 8 }}>

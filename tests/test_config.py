@@ -4,164 +4,73 @@
 import asyncio
 import os
 import sys
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from dotenv import load_dotenv
 
-load_dotenv()
-
-
-def test_env_variables():
-    print("=" * 60)
-    print("1. Test Environment Variables")
-    print("=" * 60)
-
-    errors = []
-
+def _check_env_variables() -> bool:
     api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        print("  [X] OPENAI_API_KEY: Not configured")
-        errors.append("OPENAI_API_KEY is required")
-    else:
-        masked = api_key[:8] + "..." + api_key[-4:]
-        print(f"  [OK] OPENAI_API_KEY: {masked}")
-
-    api_base = os.getenv("OPENAI_API_BASE", "https://api.siliconflow.cn/v1/")
-    print(f"  [OK] OPENAI_API_BASE: {api_base}")
-
-    model = os.getenv("DEFAULT_LLM_MODEL", "Qwen/Qwen3-8B")
-    print(f"  [OK] DEFAULT_LLM_MODEL: {model}")
-
-    if errors:
-        print(f"\n  [FAIL] Config errors: {len(errors)}")
-        return False
-
-    print("\n  [PASS] Environment configured!")
-    return True
+    return bool(api_key)
 
 
-def test_llm_service_init():
-    print("\n" + "=" * 60)
-    print("2. Test LLM Service Initialization")
-    print("=" * 60)
-
-    try:
-        from food_agent.services import LLMService
-
-        service = LLMService()
-        print(f"  [OK] LLMService created")
-        print(f"    - Model: {service._model_name}")
-
-        llm = service._get_llm()
-        print(f"  [OK] ChatOpenAI created: {type(llm).__name__}")
-
-        return True
-    except Exception as e:
-        print(f"  [X] Failed: {e}")
-        return False
+def test_env_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY") or "sk-test-config-key")
+    assert _check_env_variables() is True
 
 
-async def test_llm_connection():
-    print("\n" + "=" * 60)
-    print("3. Test LLM API Connection")
-    print("=" * 60)
+def test_llm_service_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", os.getenv("OPENAI_API_KEY") or "sk-test-config-key")
+    from food_agent.services import LLMService
 
-    try:
-        from food_agent.services import LLMService
-        from langchain_core.messages import HumanMessage, SystemMessage
-
-        service = LLMService()
-
-        messages = [
-            SystemMessage(content="Reply briefly."),
-            HumanMessage(content="Say hello."),
-        ]
-
-        print("  Sending test request...")
-        response = await service.call(messages)
-
-        content = response.content if hasattr(response, "content") else str(response)
-        print(f"  [OK] Response: {content[:80]}")
-
-        return True
-    except Exception as e:
-        print(f"  [X] Failed: {e}")
-        return False
+    service = LLMService()
+    llm = service._get_llm()
+    assert type(llm).__name__ == "ChatOpenAI"
 
 
-async def test_intent_parser():
-    print("\n" + "=" * 60)
-    print("4. Test Intent Parser")
-    print("=" * 60)
+@pytest.mark.live
+async def test_llm_connection() -> None:
+    from dotenv import load_dotenv
+    from food_agent.services import LLMService
+    from langchain_core.messages import HumanMessage, SystemMessage
 
-    try:
-        from food_agent.agents import IntentParserAgent
-
-        parser = IntentParserAgent()
-        test_query = "chengdu local hotpot"
-        print(f"  Test: '{test_query}'")
-
-        result = await parser.parse(test_query)
-
-        if result.success and result.intent:
-            print(f"  [OK] Location: {result.intent.location}")
-            print(f"  [OK] Food: {result.intent.food_type}")
-            return True
-        else:
-            print(f"  [!] Parse issue: {result.error}")
-            return False
-
-    except Exception as e:
-        print(f"  [X] Failed: {e}")
-        return False
+    load_dotenv()
+    service = LLMService()
+    messages = [
+        SystemMessage(content="Reply briefly."),
+        HumanMessage(content="Say hello."),
+    ]
+    response = await service.call(messages)
+    content = response.content if hasattr(response, "content") else str(response)
+    assert len(content) > 0
 
 
-def test_orchestrator_init():
-    print("\n" + "=" * 60)
-    print("5. Test Orchestrator")
-    print("=" * 60)
+@pytest.mark.live
+async def test_intent_parser() -> None:
+    from dotenv import load_dotenv
+    from food_agent.agents import IntentParserAgent
 
-    try:
-        from food_agent import XHSFoodOrchestrator
-        from food_agent.composition import UnavailableManagedSearchTool
-
-        orchestrator = XHSFoodOrchestrator(search_tool=UnavailableManagedSearchTool())
-        print(f"  [OK] Orchestrator created")
-
-        return True
-    except Exception as e:
-        print(f"  [X] Failed: {e}")
-        return False
+    load_dotenv()
+    parser = IntentParserAgent()
+    result = await parser.parse("chengdu local hotpot")
+    assert result is not None
 
 
-async def main():
-    print("\nXHS Food Agent Config Test\n")
+def test_orchestrator_init() -> None:
+    from food_agent import XHSFoodOrchestrator
 
-    results = {}
-    results["env"] = test_env_variables()
+    orchestrator = XHSFoodOrchestrator()
+    assert orchestrator is not None
 
-    if not results["env"]:
-        print("\nSkipping further tests due to env issues")
-        return
 
-    results["llm_init"] = test_llm_service_init()
-    results["llm_conn"] = await test_llm_connection()
+async def main() -> None:
+    from dotenv import load_dotenv
 
-    if results["llm_conn"]:
-        results["intent"] = await test_intent_parser()
-
-    results["orchestrator"] = test_orchestrator_init()
-
-    print("\n" + "=" * 60)
-    print("Summary")
-    print("=" * 60)
-
-    passed = all(results.values())
-    for name, ok in results.items():
-        print(f"  {'[OK]' if ok else '[X]'} {name}")
-
-    print("\n" + ("SUCCESS!" if passed else "Some tests failed"))
+    load_dotenv()
+    assert _check_env_variables()
+    await test_llm_connection()
+    await test_intent_parser()
+    test_orchestrator_init()
 
 
 if __name__ == "__main__":

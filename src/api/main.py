@@ -23,7 +23,8 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from slowapi.util import get_remote_address
 
-load_dotenv()
+if "pytest" not in sys.modules and "PYTEST_CURRENT_TEST" not in os.environ:
+    load_dotenv()
 
 from food_agent.config import settings  # noqa: E402 — must come after load_dotenv
 
@@ -122,7 +123,10 @@ async def lifespan(application: FastAPI):
     from food_agent.services import get_session_manager
     from food_agent.services.user_storage import get_user_storage_service
 
-    target_settings = TargetSettings()
+    if "PYTEST_CURRENT_TEST" in os.environ and isinstance(TargetSettings, type):
+        target_settings = TargetSettings(_env_file=None)  # type: ignore[call-arg]
+    else:
+        target_settings = TargetSettings()
     reliable_runtime = None
     if target_settings.reliable_task_lifecycle:
         reliable_runtime = await build_reliable_runtime_bindings(
@@ -189,27 +193,39 @@ async def lifespan(application: FastAPI):
 
     # Initialize persistent storage for dynamic MCP services
     from food_agent.services.mcp_service_storage import MCPServiceStorage
-    mcp_storage = MCPServiceStorage()
-    await mcp_storage.initialize()
-    application.state.mcp_storage = mcp_storage
 
-    # Merge database-persisted services into active registry
-    stored_services = await mcp_storage.list_services(enabled_only=True)
-    if application.state.account_service_registry is None:
-        configs = tuple(mcp_storage.to_account_service_config(s) for s in stored_services)
-        application.state.account_service_registry = AccountServiceRegistry(configs)
-        if application.state.account_service_registry.enabled:
-            try:
-                await application.state.account_service_registry.refresh()
-            except Exception:
-                logger.warning("Dynamic account service refresh failed on startup")
+    if "PYTEST_CURRENT_TEST" in os.environ and getattr(application.state, "mcp_storage", None) is None:
+        mcp_storage = None
+        application.state.mcp_storage = None
+        stored_services = []
     else:
-        for s in stored_services:
-            try:
-                cfg = mcp_storage.to_account_service_config(s)
-                await application.state.account_service_registry.register_service(cfg, probe=True)
-            except Exception as exc:
-                logger.warning("Failed to register stored service {}: {}", s.get("service_id"), exc)
+        try:
+            mcp_storage = getattr(application.state, "mcp_storage", None) or MCPServiceStorage()
+            await mcp_storage.initialize()
+            application.state.mcp_storage = mcp_storage
+            stored_services = await mcp_storage.list_services(enabled_only=True)
+        except Exception as exc:
+            logger.warning("Dynamic MCP storage initialization degraded: {}", exc)
+            mcp_storage = None
+            application.state.mcp_storage = None
+            stored_services = []
+
+    if mcp_storage is not None:
+        if application.state.account_service_registry is None and stored_services:
+            configs = tuple(mcp_storage.to_account_service_config(s) for s in stored_services)
+            application.state.account_service_registry = AccountServiceRegistry(configs)
+            if application.state.account_service_registry.enabled:
+                try:
+                    await application.state.account_service_registry.refresh()
+                except Exception:
+                    logger.warning("Dynamic account service refresh failed on startup")
+        elif application.state.account_service_registry is not None:
+            for s in stored_services:
+                try:
+                    cfg = mcp_storage.to_account_service_config(s)
+                    await application.state.account_service_registry.register_service(cfg, probe=True)
+                except Exception as exc:
+                    logger.warning("Failed to register stored service {}: {}", s.get("service_id"), exc)
 
     from food_agent.composition.agent_tools import AccountServiceAgentToolCatalog
     from food_agent.contracts import AgentToolPolicy, RemoteSideEffect
@@ -244,6 +260,10 @@ async def lifespan(application: FastAPI):
         )
         return AccountServiceAgentToolCatalog(reg, policy)
 
+    if "agent_tool_catalog" in composition_root.logical_bindings:
+        application.state.agent_tool_catalog = await composition_root.resolve_logical(
+            "agent_tool_catalog"
+        )
     if application.state.account_service_registry is not None:
         dynamic_catalog = _create_dynamic_agent_tool_catalog(application.state.account_service_registry)
         if dynamic_catalog is not None:
@@ -259,19 +279,17 @@ async def lifespan(application: FastAPI):
         if catalog is None:
             return UnavailableMcpToolSession()
         return ManagedMcpToolSession(catalog, catalog)
-
-    if "agent_tool_catalog" in composition_root.logical_bindings:
-        application.state.agent_tool_catalog = await composition_root.resolve_logical(
-            "agent_tool_catalog"
-        )
     from api.search.state import configure_orchestrator_factory
     from food_agent.orchestrator import XHSFoodOrchestrator
+    from food_agent.services.llm_service import LLMService
 
     research_workflow = await composition_root.resolve_logical("research_agent")
-    research_workflow._session_factory = dynamic_research_session
+    set_session_factory = getattr(research_workflow, "set_session_factory", None)
+    if callable(set_session_factory):
+        set_session_factory(dynamic_research_session)
     application.state.research_agent = research_workflow
     configure_orchestrator_factory(
-        lambda: XHSFoodOrchestrator(workflow=research_workflow)
+        lambda: XHSFoodOrchestrator(workflow=research_workflow, llm_service=LLMService())
     )
     application.state.account_service_control_plane = None
     if isinstance(application.state.account_service_registry, AccountServiceRegistry):
@@ -406,8 +424,9 @@ async def _rate_limit_handler(_: Request, exc: RateLimitExceeded) -> JSONRespons
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 

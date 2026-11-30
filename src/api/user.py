@@ -144,7 +144,8 @@ async def get_stats(
     elif type == "visited":
         history = await storage.get_history(user_id, limit=50)
         items = [h.to_dict() for h in history]
-        total = len(items) # Estimate for now
+        count_fn = getattr(storage, "get_history_count", None)
+        total = await count_fn(user_id) if callable(count_fn) else len(items)
     # reviews not implemented yet
     
     return {
@@ -230,9 +231,9 @@ async def update_settings_batch(
         }
     
     await storage.update_user(user_id, settings=current_settings)
-    
-    # Refetch to return full object
-    updated_user = await storage.get_user(user_id)
+
+    # Refetch to return full object (fallback to resolved user if mock/db misses)
+    updated_user = await storage.get_user(user_id) or user
     return await get_settings(updated_user)
 
 
@@ -279,4 +280,83 @@ async def update_notifications(
         "success": True,
         "data": new_notifs
     }
+
+
+DEFAULT_TOOL_APPROVAL_PREFS = [
+    {
+        "integration_name": "xhs_mcp",
+        "tool_name": "web_search",
+        "approval_preference": "always",
+        "config": {"hitl_category": "hitl-mcp"},
+    },
+    {
+        "integration_name": "workspace",
+        "tool_name": "export_audit_bundle",
+        "approval_preference": "ask",
+        "config": {"hitl_category": "hitl-project-edit"},
+    },
+]
+
+
+class ToolApprovalPreferencePayload(BaseModel):
+    integration_name: str = ""
+    tool_name: str
+    approval_preference: str = "ask"  # 'always' | 'ask' | 'never'
+    config: Optional[Dict[str, Any]] = None
+
+
+@router.get("/preferences/tool-approval")
+async def get_tool_approval_preferences(
+    user: User = Depends(get_current_user),
+):
+    """Get per-tool HITL approval preferences (always / ask / never)."""
+    current_settings = user.settings or {}
+    stored = current_settings.get("tool_approval")
+    if isinstance(stored, list) and len(stored) > 0:
+        items = stored
+    else:
+        items = DEFAULT_TOOL_APPROVAL_PREFS
+    return {
+        "success": True,
+        "data": items,
+    }
+
+
+@router.put("/preferences/tool-approval")
+async def put_tool_approval_preference(
+    payload: ToolApprovalPreferencePayload,
+    user_id: str = Depends(get_current_user_id),
+    user: User = Depends(get_current_user),
+    storage: UserStorageService = Depends(get_storage),
+):
+    """Upsert a tool approval preference (always / ask / never)."""
+    pref = payload.approval_preference if payload.approval_preference in ("always", "ask", "never") else "ask"
+    current_settings = dict(user.settings or {})
+    existing_list = list(current_settings.get("tool_approval") or DEFAULT_TOOL_APPROVAL_PREFS)
+
+    updated_entry = {
+        "integration_name": payload.integration_name or "",
+        "tool_name": payload.tool_name,
+        "approval_preference": pref,
+        "config": payload.config or {},
+    }
+
+    replaced = False
+    next_list = []
+    for item in existing_list:
+        if isinstance(item, dict) and item.get("tool_name") == payload.tool_name:
+            next_list.append(updated_entry)
+            replaced = True
+        else:
+            next_list.append(item)
+    if not replaced:
+        next_list.append(updated_entry)
+
+    current_settings["tool_approval"] = next_list
+    await storage.update_user(user_id, settings=current_settings)
+    return {
+        "success": True,
+        "data": next_list,
+    }
+
 

@@ -33,9 +33,11 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from food_agent.contracts import (
+    USER_MEMORY_CAPABILITIES,
     AgentToolExecutionContext,
     CommentEvidence,
     ContractPayload,
+    InsightClaim,
     JsonValue,
     PlatformChannel,
     ResearchGap,
@@ -46,6 +48,9 @@ from food_agent.contracts import (
     SourceEnvelope,
     ToolCapabilityMetadata,
     XhsNoteLead,
+    build_user_memory_tool_descriptors,
+    get_user_memory_runtime,
+    note_platform_challenge,
 )
 from food_agent.contracts import (
     ObservationKind as TelemetryObservationKind,
@@ -73,14 +78,48 @@ from food_agent.domain_packs.food.adaptive_pack import (
     provider_metadata as food_provider_metadata,
 )
 from food_agent.domain_packs.food.intent import FoodSearchIntent
+from food_agent.domain_packs.food.semantic_resolver import (
+    AsyncJsonLLMCaller,
+    SemanticShopCandidate,
+    UserIntentConstraint,
+    brand_similarity,
+    build_dianping_search_queries,
+    build_xhs_colloquial_queries,
+    evaluate_cross_district,
+    extract_brand_kernel,
+    extract_candidates_batch_llm,
+    homophone_skeleton,
+    infer_suzhou_or_city_district,
+    is_cuisine_compatible,
+    is_substantive_diner_comment,
+    merge_semantic_candidates,
+    parse_user_intent_constraints,
+    resolve_dianping_matches_batch,
+    resolve_turn_intent_with_memory,
+    score_dianping_hit,
+)
 from food_agent.schemas import (
     ConversationContext,
     RestaurantRecommendation,
     XHSFoodResponse,
 )
+from food_agent.schemas.restaurant import MustTryItem
+from food_agent.services.llm_service import make_fast_json_llm_caller
+from food_agent.services.session_corpus_store import (
+    SessionCorpusRecord,
+    get_session_corpus_store,
+)
+from food_agent.services.user_storage import get_user_storage_service
 
 from ..evidence import EvidenceLedger
 from ..mcp import ManagedMcpToolSession
+from ..session_corpus import (
+    SESSION_CORPUS_CAPABILITIES,
+    append_execution_to_session_corpus,
+    build_session_corpus_tool_descriptors,
+    build_session_memory_digest,
+    execute_session_corpus_tool,
+)
 from .critic import AdaptiveCritic
 from .engine import InvestigationLoop, InvestigationState
 from .planner import AdaptivePlanner
@@ -108,6 +147,7 @@ class AdaptiveWorkflowExecution:
     intent: FoodSearchIntent | None = None
     state: InvestigationState | None = None
     adaptation: FoodAdaptationResult | None = None
+    semantic_candidates: tuple[SemanticShopCandidate, ...] = ()
 
 
 # The transport facade only relies on these three attributes.  Keeping the
@@ -147,15 +187,64 @@ class ManagedMcpToolPort:
         capabilities: Iterable[str] | None = None,
         observation_recorder: Any | None = None,
         target_city: str | None = None,
+        user_query: str = "",
+        llm_caller: AsyncJsonLLMCaller | None = None,
+        progress_sink: ProgressSink | None = None,
+        session_corpus: SessionCorpusRecord | None = None,
+        conversation_context: ConversationContext | None = None,
+        resolved_intent: UserIntentConstraint | None = None,
     ) -> None:
         self.session = session
         self._observation_recorder = observation_recorder
+        self._progress_sink = progress_sink
+        self._session_corpus = session_corpus
+        self._conversation_context = conversation_context
         self._capabilities = (
             frozenset(str(item) for item in capabilities)
             if capabilities is not None
             else None
         )
-        self.target_city = target_city
+        self.user_query = user_query
+        self._llm_caller = llm_caller
+        self.intent: UserIntentConstraint = resolved_intent or parse_user_intent_constraints(
+            user_query, fallback_city=target_city
+        )
+        self.target_city = self.intent.target_city or target_city
+        self._streamed_note_ids: set[str] = set()
+        self._streamed_candidate_keys: set[str] = set()
+        self._streamed_dp_keys: set[str] = set()
+        self._total_notes_done: int = 0
+        self._total_comments_collected: int = 0
+        self._pending_comment_batch: list[dict[str, Any]] = []
+        self._processed_comment_refs: set[str] = set()
+        self._expanded_colloquial_districts: set[str] = set()
+        self._semantic_batch_tasks: list[asyncio.Task[None]] = []
+        self._semantic_lock = asyncio.Lock()
+        self._semantic_sem = asyncio.Semaphore(2)
+        self.semantic_candidates: list[SemanticShopCandidate] = []
+        self.semantic_batches_ran: bool = False
+        self.corpus_tool_invoked: bool = False
+        self.external_xhs_invoked: bool = False
+        self.reused_corpus_profiles: list[dict[str, Any]] = []
+
+    @property
+    def progress_sink(self) -> ProgressSink | None:
+        return self._progress_sink
+
+    @property
+    def llm_caller(self) -> AsyncJsonLLMCaller | None:
+        return self._llm_caller
+
+    @property
+    def streamed_dp_keys(self) -> set[str]:
+        return self._streamed_dp_keys
+
+    @property
+    def processed_comment_refs(self) -> set[str]:
+        return self._processed_comment_refs
+
+    async def flush_semantic_comment_batch(self, batch: list[dict[str, Any]]) -> None:
+        await self._flush_semantic_comment_batch(batch)
 
     @property
     def capabilities(self) -> frozenset[str] | None:
@@ -167,13 +256,555 @@ class ManagedMcpToolPort:
     def snapshot_ref(self) -> str | None:
         return self.session.snapshot_ref
 
+    def _session_supports(self, platform: PlatformChannel, cap: str) -> bool:
+        if self._capabilities is not None and cap not in self._capabilities:
+            found_prefixed = any(
+                c == cap or c.endswith(f".{cap}") for c in self._capabilities
+            )
+            if not found_prefixed:
+                return False
+        snapshot = getattr(self.session, "snapshot", None)
+        projection = getattr(snapshot, "projection", None)
+        if not projection:
+            return False
+        for item in projection:
+            if getattr(item, "platform", None) != platform:
+                continue
+            for raw_attr in (getattr(item, "capability", ""), getattr(item, "public_name", "")):
+                val = str(raw_attr or "")
+                for prefix in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip"):
+                    if val.startswith(prefix + "."):
+                        val = val[len(prefix) + 1 :]
+                        break
+                if val == cap or str(raw_attr or "") == cap:
+                    return True
+        return False
+
+    async def _flush_semantic_comment_batch(self, batch: list[dict[str, Any]]) -> None:
+        if not batch:
+            return
+        async with self._semantic_sem:
+            extracted = await extract_candidates_batch_llm(
+                batch,
+                intent=self.intent,
+                llm_caller=self._llm_caller,
+            )
+        async with self._semantic_lock:
+            self.semantic_batches_ran = True
+            if not extracted:
+                return
+            self.semantic_candidates = merge_semantic_candidates(
+                [*self.semantic_candidates, *extracted],
+                intent=self.intent,
+            )
+            if self._progress_sink is None:
+                return
+            pos_list = [
+                c
+                for c in self.semantic_candidates
+                if c.polarity in {"recommend", "mixed"} and c.evidence_quotes
+            ]
+            for cand in pos_list:
+                ckey = homophone_skeleton(
+                    extract_brand_kernel(cand.core_brand) or _clean_shop_name_for_match(cand.core_brand)
+                )
+                if not ckey:
+                    continue
+                is_new = ckey not in self._streamed_candidate_keys
+                self._streamed_candidate_keys.add(ckey)
+                total_cands = len(self._streamed_candidate_keys)
+                if cand.is_cross_district and cand.cross_district_label:
+                    loc_part = f" · {cand.cross_district_label}"
+                elif cand.landmark_hints:
+                    loc_part = f" · {cand.landmark_hints[0][:10]}"
+                elif cand.district_hints:
+                    loc_part = f" · {cand.district_hints[0][:8]}"
+                else:
+                    loc_part = ""
+                note_src = cand.source_note_titles[0][:12] if cand.source_note_titles else ""
+                suffix = f"（来自《{note_src}》评论）" if note_src else ""
+                if is_new or cand.is_cross_district:
+                    await _notify(
+                        self._progress_sink,
+                        "tool_item",
+                        step="step3",
+                        item_type="candidate_found",
+                        item_id=f"cand:{ckey}",
+                        shop_name=cand.core_brand,
+                        title=f"{cand.core_brand}{loc_part}{suffix}",
+                        done=True,
+                        active=False,
+                        total_candidates=total_cands,
+                        message=f"智能筛出 {total_cands} 家契合意图的候选门店",
+                    )
+
+    async def flush_all_semantic_batches(self) -> None:
+        if self._pending_comment_batch:
+            rem = self._pending_comment_batch[:]
+            self._pending_comment_batch.clear()
+            self._semantic_batch_tasks.append(
+                asyncio.create_task(self._flush_semantic_comment_batch(rem))
+            )
+        if self._semantic_batch_tasks:
+            pending = list(self._semantic_batch_tasks)
+            self._semantic_batch_tasks.clear()
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _stream_xhs_notes_search(
+        self,
+        platform: PlatformChannel,
+        effective_args: dict[str, Any],
+    ) -> SourceCall:
+        want_details = bool(effective_args.get("include_details", True))
+        want_comments = bool(effective_args.get("include_comments", True)) and int(
+            effective_args.get("max_comments", 20) or 0
+        ) > 0
+        can_detail = self._session_supports(platform, "notes.detail")
+        can_comments = self._session_supports(platform, "comments.search")
+
+        if not ((want_details or want_comments) and (can_detail or can_comments)):
+            return await self.session.call(platform, "notes.search", effective_args)
+
+        raw_query_str = str(effective_args.get("query") or effective_args.get("keyword") or "").strip()
+        colloquial_queries = build_xhs_colloquial_queries(raw_query_str, self.intent)
+        primary_query = colloquial_queries[0] if colloquial_queries else raw_query_str
+
+        fast_args = {
+            **effective_args,
+            "include_details": False,
+            "include_comments": False,
+        }
+        if primary_query:
+            if "query" in fast_args:
+                fast_args["query"] = primary_query
+            elif "keyword" in fast_args:
+                fast_args["keyword"] = primary_query
+
+        search_call = await self.session.call(platform, "notes.search", fast_args)
+        if not search_call.success:
+            return search_call
+
+        base_items = [
+            dict(row)
+            for row in food_provider_items(search_call.data, operation="notes.search")
+            if isinstance(row, Mapping)
+        ]
+
+        # Dual colloquial district recall (e.g. '虎丘' -> '苏州狮山' / '苏州新区') when primary recall is narrow
+        extra_colloquial = colloquial_queries[1:3]
+        if (
+            extra_colloquial
+            and self.intent.target_district
+            and self.intent.target_district not in self._expanded_colloquial_districts
+            and (len(base_items) < 16 or "虎丘" in raw_query_str or "工业园区" in raw_query_str)
+        ):
+            self._expanded_colloquial_districts.add(self.intent.target_district)
+            seen_nids = {
+                str(r.get("note_id") or r.get("id") or "")
+                for r in base_items
+                if r.get("note_id") or r.get("id")
+            }
+
+            async def _fetch_colloquial(extra_q: str) -> list[dict[str, Any]]:
+                sub_args = dict(fast_args)
+                if "query" in sub_args or "keyword" not in sub_args:
+                    sub_args["query"] = extra_q
+                else:
+                    sub_args["keyword"] = extra_q
+                with suppress(Exception):
+                    sub_call = await self.session.call(platform, "notes.search", sub_args)
+                    if sub_call.success:
+                        return [
+                            {**dict(row), "search_query": extra_q}
+                            for row in food_provider_items(sub_call.data, operation="notes.search")
+                            if isinstance(row, Mapping)
+                        ]
+                return []
+
+            extra_lists = await asyncio.gather(*(_fetch_colloquial(eq) for eq in extra_colloquial))
+            for extra_rows in extra_lists:
+                for erow in extra_rows:
+                    enid = str(erow.get("note_id") or erow.get("id") or "")
+                    if not enid or enid in seen_nids:
+                        continue
+                    seen_nids.add(enid)
+                    base_items.append(erow)
+                    if len(base_items) >= 22:
+                        break
+                if len(base_items) >= 22:
+                    break
+
+        if not base_items:
+            return search_call
+
+        total_notes = len(base_items)
+        for idx, row in enumerate(base_items, start=1):
+            nid = str(row.get("note_id") or row.get("id") or f"note_{idx}")
+            card_map = row.get("note_card") if isinstance(row.get("note_card"), Mapping) else {}
+            ntitle = str(
+                row.get("title")
+                or row.get("display_title")
+                or card_map.get("display_title")
+                or row.get("summary")
+                or row.get("desc")
+                or f"小红书探店笔记 #{idx}"
+            ).strip()
+            ntitle_short = ntitle[:36] + ("…" if len(ntitle) > 36 else "")
+            if nid not in self._streamed_note_ids:
+                self._streamed_note_ids.add(nid)
+                await _notify(
+                    self._progress_sink,
+                    "tool_item",
+                    step="step2",
+                    item_type="note_found",
+                    item_id=f"note:{nid}",
+                    note_id=nid,
+                    index=idx,
+                    total=total_notes,
+                    title=f"《{ntitle_short}》· 正在深挖评论…",
+                    done=False,
+                    active=True,
+                    message=f"检索到 {total_notes} 篇笔记，正在逐篇采集评论 (0/{total_notes})",
+                )
+
+        sem = asyncio.Semaphore(2)
+        max_comments = min(int(effective_args.get("max_comments", 20) or 20), 20)
+        # Top-level comment pages already embed inline sub_comments; disabling extra
+        # inner-reply pagination avoids triggering XHS 300013 burst rate-limits.
+        include_replies = False
+
+        def _count_and_extract_comment_texts(raw_comms: Any) -> tuple[int, list[str]]:
+            if not isinstance(raw_comms, (list, tuple)):
+                return 0, []
+            total = 0
+            diner_texts: list[str] = []
+            stack: list[Mapping[str, Any]] = [c for c in raw_comms if isinstance(c, Mapping)]
+            visited_ids: set[str] = set()
+            while stack:
+                c_item = stack.pop(0)
+                cid = str(c_item.get("comment_id") or c_item.get("id") or "")
+                if cid:
+                    if cid in visited_ids:
+                        continue
+                    visited_ids.add(cid)
+                ct = c_item.get("content") or c_item.get("text") or c_item.get("comment")
+                if ct:
+                    total += 1
+                    tags_raw = c_item.get("tags") or c_item.get("show_tags") or ()
+                    is_author = isinstance(tags_raw, (list, tuple)) and "is_author" in tags_raw
+                    if not is_author:
+                        diner_texts.append(str(ct))
+                for r_key in ("replies_detail", "sub_comments", "subComments", "reply_list"):
+                    r_list = c_item.get(r_key)
+                    if isinstance(r_list, (list, tuple)):
+                        for r_item in r_list:
+                            if isinstance(r_item, Mapping):
+                                stack.append(r_item)
+            return total, diner_texts
+
+        async def _enrich_one(rank: int, base_row: dict[str, Any]) -> tuple[int, dict[str, Any], int]:
+            nid = str(base_row.get("note_id") or base_row.get("id") or "")
+            if not nid:
+                return rank, base_row, 0
+            async with sem:
+                if rank > 0:
+                    await asyncio.sleep(0.15)
+                merged = dict(base_row)
+                if want_details and can_detail:
+                    detail_call = await self.session.call(
+                        platform,
+                        "notes.detail",
+                        {
+                            "note_id": nid,
+                            "include_comments": want_comments,
+                            "max_comments": max_comments,
+                            "include_replies": include_replies,
+                        },
+                    )
+                    if detail_call.success:
+                        detail_items = food_provider_items(detail_call.data, operation="notes.detail")
+                        if detail_items and isinstance(detail_items[0], Mapping):
+                            for k, v in detail_items[0].items():
+                                if v not in (None, "", [], {}) or k not in merged:
+                                    merged[k] = v
+                            merged["search_rank"] = base_row.get("search_rank", rank + 1)
+                            if base_row.get("search_query"):
+                                merged["search_query"] = base_row["search_query"]
+                            c_len, _ = _count_and_extract_comment_texts(merged.get("comments"))
+                            merged["comment_collected_count"] = c_len
+                            merged["comment_count"] = max(
+                                int(merged.get("comment_count") or base_row.get("comment_count") or 0),
+                                c_len,
+                            )
+                            return rank, merged, c_len
+                if want_comments and can_comments:
+                    comm_call = await self.session.call(
+                        platform,
+                        "comments.search",
+                        {
+                            "note_id": nid,
+                            "max_comments": max_comments,
+                            "include_replies": include_replies,
+                        },
+                    )
+                    if comm_call.success:
+                        c_rows = [
+                            dict(c)
+                            for c in food_provider_items(comm_call.data, operation="comments.search")
+                            if isinstance(c, Mapping)
+                        ]
+                        merged["comments"] = c_rows
+                        c_len, _ = _count_and_extract_comment_texts(c_rows)
+                        merged["comment_collected_count"] = c_len
+                        merged["comment_count"] = max(
+                            int(merged.get("comment_count") or base_row.get("comment_count") or 0),
+                            c_len,
+                        )
+                        return rank, merged, c_len
+                c_len, _ = _count_and_extract_comment_texts(merged.get("comments"))
+                return rank, merged, c_len
+
+        enriched_by_rank: dict[int, dict[str, Any]] = {}
+        wave_done = 0
+        tasks = [asyncio.create_task(_enrich_one(i, r)) for i, r in enumerate(base_items)]
+        try:
+            for fut in asyncio.as_completed(tasks):
+                rank, enriched_row, c_count = await fut
+                enriched_by_rank[rank] = enriched_row
+                wave_done += 1
+                self._total_notes_done += 1
+                self._total_comments_collected += c_count
+
+                nid = str(enriched_row.get("note_id") or enriched_row.get("id") or f"note_{rank + 1}")
+                card_map = (
+                    enriched_row.get("note_card")
+                    if isinstance(enriched_row.get("note_card"), Mapping)
+                    else {}
+                )
+                ntitle = str(
+                    enriched_row.get("title")
+                    or enriched_row.get("display_title")
+                    or card_map.get("display_title")
+                    or enriched_row.get("summary")
+                    or enriched_row.get("desc")
+                    or f"小红书探店笔记 #{rank + 1}"
+                ).strip()
+                ntitle_short = ntitle[:34] + ("…" if len(ntitle) > 34 else "")
+                await _notify(
+                    self._progress_sink,
+                    "tool_item",
+                    step="step2",
+                    item_type="note_comments",
+                    item_id=f"note:{nid}",
+                    note_id=nid,
+                    title=f"《{ntitle_short}》· {c_count} 条评论",
+                    comment_count=c_count,
+                    done_count=wave_done,
+                    total_count=total_notes,
+                    total_comments=self._total_comments_collected,
+                    done=True,
+                    active=False,
+                    message=f"已采集 {self._total_notes_done} 篇笔记、{self._total_comments_collected} 条评论 ({wave_done}/{total_notes})",
+                )
+                raw_comm_rows = enriched_row.get("comments")
+                if isinstance(raw_comm_rows, (list, tuple)):
+                    stack_c: list[Mapping[str, Any]] = [c for c in raw_comm_rows if isinstance(c, Mapping)]
+                    seen_cids: set[str] = set()
+                    while stack_c:
+                        c_obj = stack_c.pop(0)
+                        cid = str(c_obj.get("comment_id") or c_obj.get("id") or "")
+                        if cid:
+                            if cid in seen_cids:
+                                continue
+                            seen_cids.add(cid)
+                        ct = str(c_obj.get("content") or c_obj.get("text") or c_obj.get("comment") or "").strip()
+                        tags_raw = c_obj.get("tags") or c_obj.get("show_tags") or ()
+                        is_author = isinstance(tags_raw, (list, tuple)) and "is_author" in tags_raw
+                        if not is_author and is_substantive_diner_comment(ct):
+                            ev_ref = f"xhs:note:{nid}:comment:{cid}" if cid else f"xhs:note:{nid}:{hash(ct)}"
+                            if ev_ref not in self._processed_comment_refs:
+                                self._processed_comment_refs.add(ev_ref)
+                                self._pending_comment_batch.append(
+                                    {
+                                        "note_id": nid,
+                                        "comment_id": cid,
+                                        "note_title": ntitle_short,
+                                        "text": ct,
+                                        "evidence_ref": f"xhs:note:{nid}:comment:{cid}" if cid else f"xhs:note:{nid}",
+                                    }
+                                )
+                        for rk in ("replies_detail", "sub_comments", "subComments", "reply_list"):
+                            r_sub = c_obj.get(rk)
+                            if isinstance(r_sub, (list, tuple)):
+                                for sr in r_sub:
+                                    if isinstance(sr, Mapping):
+                                        stack_c.append(sr)
+                    if len(self._pending_comment_batch) >= 28:
+                        batch_slice = self._pending_comment_batch[:36]
+                        self._pending_comment_batch = self._pending_comment_batch[36:]
+                        self._semantic_batch_tasks.append(
+                            asyncio.create_task(self._flush_semantic_comment_batch(batch_slice))
+                        )
+            await self.flush_all_semantic_batches()
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            for bt in self._semantic_batch_tasks:
+                if not bt.done():
+                    bt.cancel()
+            raise
+
+        ordered_items = [enriched_by_rank.get(i, base_items[i]) for i in range(total_notes)]
+        base_data = search_call.data
+        if isinstance(base_data, Mapping):
+            merged_payload: dict[str, Any] = dict(base_data)
+            if "structuredContent" in merged_payload and isinstance(merged_payload["structuredContent"], Mapping):
+                sc = dict(merged_payload["structuredContent"])
+                sc["items"] = ordered_items
+                sc["count"] = len(ordered_items)
+                sc["evidence_mode"] = "detail_and_comments"
+                merged_payload["structuredContent"] = sc
+                if isinstance(merged_payload.get("content"), list):
+                    merged_payload["content"] = [{"type": "json", "json": sc}]
+            else:
+                merged_payload["items"] = ordered_items
+                merged_payload["count"] = len(ordered_items)
+                merged_payload["evidence_mode"] = "detail_and_comments"
+        else:
+            merged_payload = {
+                "status": "success",
+                "query": str(effective_args.get("query") or ""),
+                "items": ordered_items,
+                "count": len(ordered_items),
+                "total_count": len(ordered_items),
+                "evidence_mode": "detail_and_comments",
+                "provenance": {"source": "xhs", "operation": "notes.search"},
+            }
+        return search_call.model_copy(
+            update={"data": cast(JsonValue, _json_safe(merged_payload))}
+        )
+
     async def call(
         self,
         capability: str,
         arguments: Mapping[str, Any],
         action: Any | None = None,
     ) -> SourceCall:
+        stripped_cap = capability.removeprefix("session_memory.").removeprefix("user_memory.")
+        if stripped_cap in USER_MEMORY_CAPABILITIES:
+            subj = getattr(self._conversation_context, "subject_key", "") or ""
+            sid_now = getattr(self._conversation_context, "session_id", "") or ""
+            await _notify(
+                self._progress_sink,
+                "tool_item",
+                step="step2",
+                item_type="corpus_lookup",
+                item_id="user_memory:search",
+                title="检索用户跨会话长期记忆与历史探店档案 (pgvector + MemoryRecords)...",
+                done=False,
+                active=True,
+            )
+            um_call, um_profs = await get_user_memory_runtime().execute_user_memory_search_tool(
+                arguments,
+                subject_ref=subj,
+                current_session_id=sid_now,
+            )
+            if um_profs:
+                self.reused_corpus_profiles.extend(um_profs)
+            await _notify(
+                self._progress_sink,
+                "tool_item",
+                step="step2",
+                item_type="corpus_lookup",
+                item_id="user_memory:search",
+                title=f"已调取跨会话长期记忆（命中 {len((um_call.data or {}).get('comments') or ())} 条历史线索）",
+                done=True,
+                active=False,
+            )
+            return um_call
+
+        if stripped_cap in SESSION_CORPUS_CAPABILITIES and self._session_corpus is not None:
+            self.corpus_tool_invoked = True
+            await _notify(
+                self._progress_sink,
+                "workflow_stage",
+                stage="xhs_collecting",
+                capability=stripped_cap,
+            )
+            await _notify(
+                self._progress_sink,
+                "tool_item",
+                step="step2",
+                item_type="corpus_lookup",
+                item_id=f"corpus:{stripped_cap}",
+                title=(
+                    f"复用会话记忆语料（{len(self._session_corpus.notes)} 篇笔记 · "
+                    f"{len(self._session_corpus.comments)} 条评论 · "
+                    f"{len(self._session_corpus.candidates)} 家门店）"
+                ),
+                done=False,
+                active=True,
+                message="正在本会话已采集评论与门店库中进行语义检索...",
+            )
+            c_call, c_cands, c_profs = await execute_session_corpus_tool(
+                stripped_cap,
+                arguments,
+                corpus=self._session_corpus,
+                context=self._conversation_context or ConversationContext(),
+                user_input=self.user_query,
+                llm_caller=self._llm_caller,
+            )
+            if c_profs:
+                self.reused_corpus_profiles.extend(c_profs)
+            async with self._semantic_lock:
+                self.semantic_batches_ran = True
+                if c_cands:
+                    self.semantic_candidates = merge_semantic_candidates(
+                        [*self.semantic_candidates, *c_cands],
+                        intent=self.intent,
+                    )
+                    if self._progress_sink is not None:
+                        for cand in c_cands:
+                            ckey = homophone_skeleton(
+                                extract_brand_kernel(cand.core_brand) or _clean_shop_name_for_match(cand.core_brand)
+                            )
+                            if not ckey or ckey in self._streamed_candidate_keys:
+                                continue
+                            self._streamed_candidate_keys.add(ckey)
+                            why_s = cand.evidence_quotes[0][:24] if cand.evidence_quotes else "契合本轮条件"
+                            await _notify(
+                                self._progress_sink,
+                                "tool_item",
+                                step="step3",
+                                item_type="candidate_found",
+                                item_id=f"cand:{ckey}",
+                                shop_name=cand.core_brand,
+                                title=f"{cand.core_brand} · {why_s}（会话记忆复用）",
+                                done=True,
+                                active=False,
+                                total_candidates=len(self._streamed_candidate_keys),
+                                message=f"已从会话记忆库筛出 {len(self._streamed_candidate_keys)} 家契合候选门店",
+                            )
+            await _notify(
+                self._progress_sink,
+                "tool_item",
+                step="step2",
+                item_type="corpus_lookup",
+                item_id=f"corpus:{stripped_cap}",
+                title=(
+                    f"会话记忆库检索完成 · 筛出 {len(c_cands)} 家匹配门店"
+                    + ("（命中充足）" if len(c_cands) >= 3 else "（命中较少，评估是否补采）")
+                ),
+                done=True,
+                active=False,
+                message=f"已从 {len(self._session_corpus.comments)} 条历史评论中筛出 {len(c_cands)} 家匹配候选",
+            )
+            return c_call
+
         platform = self._platform_for(capability, action, arguments)
+        if platform == PlatformChannel.XHS_PC:
+            self.external_xhs_invoked = True
         normalized_cap = capability
         for p in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip"):
             if normalized_cap.startswith(p + "."):
@@ -192,11 +823,180 @@ class ManagedMcpToolPort:
                 if not effective_args.get("city") and not effective_args.get("city_name"):
                     effective_args["city"] = self.target_city
                 query = str(effective_args.get("keyword") or effective_args.get("query") or "").strip()
-                if query and self.target_city not in query:
-                    effective_args["keyword"] = f"{self.target_city} {query}"
+                active_city = str(effective_args.get("city") or effective_args.get("city_name") or self.target_city or "").strip()
+                if active_city and query.startswith(active_city):
+                    stripped_q = query[len(active_city) :].strip()
+                    if len(stripped_q) >= 2:
+                        query = stripped_q
+                if query:
+                    effective_args["keyword"] = query
+        dp_target = ""
+        silent_dp_progress = bool(effective_args.pop("_silent_progress", False))
+        if platform == PlatformChannel.DIANPING:
+            await _notify(
+                self._progress_sink,
+                "workflow_stage",
+                stage="dianping_enriching",
+                capability=normalized_cap,
+            )
+            dp_target = str(
+                effective_args.get("_shop_name")
+                or effective_args.get("keyword")
+                or effective_args.get("query")
+                or effective_args.get("shop_id")
+                or ""
+            ).strip()
+            effective_args.pop("_shop_name", None)
+            if self._progress_sink is not None and dp_target and not silent_dp_progress:
+                op_verb = (
+                    "拉取食客评价与菜品实拍"
+                    if normalized_cap.startswith("reviews.")
+                    else "拉取门店详情与实拍图"
+                    if normalized_cap.startswith("places.detail")
+                    else "核验商户"
+                )
+                await _notify(
+                    self._progress_sink,
+                    "tool_item",
+                    step="step5",
+                    item_type="shop_verifying",
+                    item_id=f"dp:{normalized_cap}:{dp_target}",
+                    title=f"{op_verb}：{dp_target}",
+                    done=False,
+                    active=True,
+                    message=f"正在{op_verb}：{dp_target}",
+                )
+        else:
+            await _notify(
+                self._progress_sink,
+                "workflow_stage",
+                stage="xhs_collecting",
+                capability=normalized_cap,
+            )
         started = monotonic()
         try:
-            result = await self.session.call(platform, normalized_cap, effective_args)
+            if (
+                self._progress_sink is not None
+                and platform == PlatformChannel.XHS_PC
+                and normalized_cap == "notes.search"
+            ):
+                result = await self._stream_xhs_notes_search(platform, effective_args)
+            else:
+                result = await self.session.call(platform, normalized_cap, effective_args)
+                if (
+                    self._progress_sink is not None
+                    and platform == PlatformChannel.DIANPING
+                    and dp_target
+                    and not silent_dp_progress
+                ):
+                    dp_err_text = " ".join(
+                        str(part)
+                        for part in (
+                            result.error_code,
+                            result.error_message,
+                            result.data.get("error") if isinstance(result.data, Mapping) else "",
+                        )
+                        if part
+                    ).casefold()
+                    is_dp_error = (not result.success) or bool(
+                        isinstance(result.data, Mapping) and result.data.get("is_error")
+                    )
+                    dp_items = (
+                        food_provider_items(result.data, operation=normalized_cap)
+                        if not is_dp_error
+                        else ()
+                    )
+                    first_dp = dp_items[0] if dp_items and isinstance(dp_items[0], Mapping) else None
+                    if is_dp_error and any(
+                        kw in dp_err_text
+                        for kw in ("interactive verification", "challenge", "authentication", "not authenticated", "cookie")
+                    ):
+                        await _notify(
+                            self._progress_sink,
+                            "tool_item",
+                            step="step5",
+                            item_type="shop_verify_warning",
+                            item_id=f"dp:{normalized_cap}:{dp_target}",
+                            title=f"{dp_target} · 大众点评需完成验证/登录，暂无法拉取价格与实拍",
+                            done=True,
+                            active=False,
+                            message="大众点评账号需完成扫码或安全验证后方可拉取权威门店详情",
+                        )
+                    elif normalized_cap.startswith("reviews."):
+                        img_cnt = sum(
+                            len(FoodAdaptivePack.clean_media_urls(row.get("images")))
+                            for row in dp_items
+                            if isinstance(row, Mapping)
+                        )
+                        self._streamed_dp_keys.add(dp_target)
+                        rev_summary = (
+                            f"{dp_target} · 关联 {len(dp_items)} 条点评、{img_cnt} 张菜品实拍"
+                            if dp_items
+                            else f"{dp_target} · 已核对门店评价页"
+                        )
+                        await _notify(
+                            self._progress_sink,
+                            "tool_item",
+                            step="step5",
+                            item_type="shop_verified",
+                            item_id=f"dp:{normalized_cap}:{dp_target}",
+                            title=rev_summary,
+                            done=True,
+                            active=False,
+                            message=f"已关联 {dp_target} 菜品实拍与食客评价",
+                        )
+                    elif first_dp:
+                        sname = str(first_dp.get("name") or first_dp.get("shop_name") or dp_target)
+                        rating = first_dp.get("rating") or first_dp.get("score")
+                        price = first_dp.get("average_price") or first_dp.get("avg_price") or first_dp.get("price")
+                        addr_preview = str(
+                            first_dp.get("region")
+                            or first_dp.get("business_area")
+                            or first_dp.get("address")
+                            or ""
+                        ).strip()
+                        photo_cnt = len(
+                            FoodAdaptivePack.clean_media_urls(
+                                first_dp.get("image_url"),
+                                first_dp.get("images"),
+                                first_dp.get("photos"),
+                            )
+                        )
+                        dishes_preview = list(FoodAdaptivePack.string_values(first_dp.get("recommended_dishes")))[:2]
+                        meta_bits = [sname]
+                        if rating:
+                            meta_bits.append(f"★{rating}")
+                        if price:
+                            meta_bits.append(f"¥{price}/人")
+                        if addr_preview:
+                            meta_bits.append(_truncate(addr_preview, 14))
+                        if photo_cnt > 0:
+                            meta_bits.append(f"{photo_cnt}张实拍")
+                        elif dishes_preview:
+                            meta_bits.append(f"招牌 {'/'.join(dishes_preview)}")
+                        self._streamed_dp_keys.add(dp_target)
+                        await _notify(
+                            self._progress_sink,
+                            "tool_item",
+                            step="step5",
+                            item_type="shop_verified",
+                            item_id=f"dp:{normalized_cap}:{dp_target}",
+                            title=" · ".join(meta_bits),
+                            done=True,
+                            active=False,
+                            message=f"已补全 {len(self._streamed_dp_keys)} 家大众点评权威资料（图片/价格/评分/地址）",
+                        )
+                    else:
+                        await _notify(
+                            self._progress_sink,
+                            "tool_item",
+                            step="step5",
+                            item_type="shop_verified",
+                            item_id=f"dp:{normalized_cap}:{dp_target}",
+                            title=f"{dp_target} · 大众点评未命中同名门店",
+                            done=True,
+                            active=False,
+                        )
         except asyncio.CancelledError:
             self._record_tool_call(
                 capability,
@@ -302,16 +1102,24 @@ class ManagedMcpToolPort:
 class _FoodAwarePlanner:
     """Add the current Food projection to each model planning turn."""
 
-    def __init__(self, planner: Any, pack: FoodAdaptivePack) -> None:
+    def __init__(
+        self,
+        planner: Any,
+        pack: FoodAdaptivePack,
+        progress_sink: ProgressSink | None = None,
+    ) -> None:
         self._planner = planner
         self._pack = pack
+        self._progress_sink = progress_sink
 
     async def plan(self, goal: Any, **kwargs: Any) -> Any:
         return await self._invoke("plan", goal, kwargs)
 
     async def initial_plan(self, goal: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("mode", "initial")
-        return await self._invoke("initial_plan", goal, kwargs)
+        result = await self._invoke("initial_plan", goal, kwargs)
+        await _notify(self._progress_sink, "workflow_stage", stage="intent_planned")
+        return result
 
     async def replan(self, goal: Any, **kwargs: Any) -> Any:
         kwargs.setdefault("mode", "replan")
@@ -322,40 +1130,71 @@ class _FoodAwarePlanner:
         if method is None:
             raise TypeError("Food planner must provide plan/initial_plan/replan")
         state = kwargs.get("state")
+        projection = _adapt_observations(self._pack, _state_observations(state))
+        has_claims = bool(projection and projection.claims)
         enriched_goal = _enrich_goal(
             goal,
-            _adapt_observations(self._pack, _state_observations(state)),
+            projection,
             pack=self._pack,
             run_id=_investigation_id(state, goal),
             existing_action_ids=_state_action_ids(state),
-            include_comments=not bool(_state_observations(state)),
+            include_comments=not has_claims and not bool(_state_observations(state)),
         )
-        value = _invoke_named(method, enriched_goal, kwargs)
+        call_kwargs = dict(kwargs)
+        if has_claims:
+            if state is not None:
+                call_kwargs["state"] = _compact_state_for_food_model(state)
+            if call_kwargs.get("observations"):
+                call_kwargs["observations"] = _compact_observations_for_food_model(
+                    call_kwargs["observations"]
+                )
+        value = _invoke_named(method, enriched_goal, call_kwargs)
         return await value if inspect.isawaitable(value) else value
 
 
 class _FoodAwareCritic:
     """Give the Critic normalized Food claims without hiding raw evidence."""
 
-    def __init__(self, critic: Any, pack: FoodAdaptivePack) -> None:
+    def __init__(
+        self,
+        critic: Any,
+        pack: FoodAdaptivePack,
+        progress_sink: ProgressSink | None = None,
+    ) -> None:
         self._critic = critic
         self._pack = pack
+        self._progress_sink = progress_sink
 
     async def critique(self, goal: Any, **kwargs: Any) -> Any:
+        await _notify(self._progress_sink, "workflow_stage", stage="evidence_analyzing")
         method = getattr(self._critic, "critique", None) or getattr(self._critic, "review", None)
         if method is None:
             raise TypeError("Food critic must provide critique/review")
         state = kwargs.get("state")
+        projection = self._projection(state, kwargs.get("observations") or ())
+        has_claims = bool(projection and projection.claims)
         enriched_goal = _enrich_goal(
             goal,
-            self._projection(state, kwargs.get("observations")),
+            projection,
             pack=self._pack,
             run_id=_investigation_id(state, goal),
             existing_action_ids=_state_action_ids(state),
-            include_comments=not bool(_state_observations(state)),
+            include_comments=not has_claims,
         )
-        value = _invoke_named(method, enriched_goal, kwargs)
-        return await value if inspect.isawaitable(value) else value
+        call_kwargs = dict(kwargs)
+        if has_claims:
+            if state is not None:
+                call_kwargs["state"] = _compact_state_for_food_model(state)
+            if call_kwargs.get("observations"):
+                call_kwargs["observations"] = _compact_observations_for_food_model(
+                    call_kwargs["observations"]
+                )
+        value = _invoke_named(method, enriched_goal, call_kwargs)
+        decision = await value if inspect.isawaitable(value) else value
+        if hasattr(decision, "stop") and not decision.stop and not getattr(decision, "replan_required", False) and not getattr(decision, "appended_actions", ()):
+            if hasattr(decision, "model_copy"):
+                decision = decision.model_copy(update={"replan_required": True})
+        return decision
 
     review = critique
 
@@ -395,6 +1234,7 @@ class AdaptiveFoodResearchWorkflow:
         evidence: EvidenceLedger | None = None,
         profiles: Any | None = None,
         observation_port: Any | None = None,
+        semantic_llm_caller: AsyncJsonLLMCaller | None = None,
     ) -> None:
         if not callable(session_factory):
             raise TypeError("session_factory must be callable")
@@ -412,6 +1252,7 @@ class AdaptiveFoodResearchWorkflow:
         self._evidence = evidence or EvidenceLedger()
         self._profiles = profiles
         self._observation_port = observation_port
+        self._semantic_llm_caller = semantic_llm_caller
         self._tool_capabilities = tuple(
             item if isinstance(item, ToolCapabilityMetadata)
             else ToolCapabilityMetadata.model_validate(item)
@@ -427,6 +1268,12 @@ class AdaptiveFoodResearchWorkflow:
     def domain_pack(self) -> FoodAdaptivePack:
         return self._domain_pack
 
+    def set_session_factory(self, session_factory: SessionFactory) -> None:
+        """Update the MCP session factory without touching private state externally."""
+        if not callable(session_factory):
+            raise TypeError("session_factory must be callable")
+        self._session_factory = session_factory
+
     async def execute(
         self,
         user_input: str,
@@ -439,16 +1286,31 @@ class AdaptiveFoodResearchWorkflow:
 
         context.add_user_message(user_input)
         context.turn_count += 1
-        if not getattr(context, "target_city", None):
-            for candidate in ("连云港", "北京", "上海", "广州", "深圳", "成都", "杭州", "南京", "武汉", "重庆", "西安", "苏州", "天津", "长沙", "郑州", "青岛", "大连", "厦门", "三亚", "昆明"):
-                if candidate in user_input:
-                    context.target_city = candidate
-                    break
-        authority = tool_context or AgentToolExecutionContext(
-            tenant_ref="default",
-            platforms=(PlatformChannel.XHS_PC, PlatformChannel.DIANPING),
-            account_refs={"xhs_pc": "default", "dianping": "default"},
+        base_platforms: list[PlatformChannel] = [PlatformChannel.XHS_PC, PlatformChannel.DIANPING]
+        base_accounts: dict[str, str] = {"xhs_pc": "default", "dianping": "default"}
+        wants_travel_synergy = any(
+            kw in user_input
+            for kw in ("高铁", "动车", "火车", "车次", "机票", "航班", "酒店", "住宿", "民宿", "客车", "汽车票", "怎么去")
         )
+        if wants_travel_synergy:
+            base_platforms.append(PlatformChannel("ctrip"))
+            base_accounts["ctrip"] = "default"
+        if tool_context is not None:
+            if wants_travel_synergy and PlatformChannel("ctrip") not in tool_context.platforms:
+                authority = AgentToolExecutionContext(
+                    tenant_ref=tool_context.tenant_ref,
+                    platforms=(*tool_context.platforms, PlatformChannel("ctrip")),
+                    account_refs={**dict(tool_context.account_refs), "ctrip": "default"},
+                    expected_session_versions=tool_context.expected_session_versions,
+                )
+            else:
+                authority = tool_context
+        else:
+            authority = AgentToolExecutionContext(
+                tenant_ref="default",
+                platforms=tuple(base_platforms),
+                account_refs=base_accounts,
+            )
         run_id = f"food-adaptive:{uuid4().hex}"
         recorder = recorder_for(self._observation_port, run_id)
         scheduler: ActionScheduler | None = None
@@ -462,16 +1324,129 @@ class AdaptiveFoodResearchWorkflow:
         )
         try:
             session = await _resolve_session(self._session_factory)
-            await session.open(authority)
+            try:
+                await session.open(authority)
+            except Exception:
+                # Fallback if dynamic ctrip platform was not registered in an offline test catalog
+                if wants_travel_synergy and tool_context is None:
+                    authority = AgentToolExecutionContext(
+                        tenant_ref="default",
+                        platforms=(PlatformChannel.XHS_PC, PlatformChannel.DIANPING),
+                        account_refs={"xhs_pc": "default", "dianping": "default"},
+                    )
+                    await session.open(authority)
+                else:
+                    raise
+            active_corpus: SessionCorpusRecord | None = None
+            if getattr(context, "session_id", ""):
+                with suppress(Exception):
+                    loaded_c = await get_session_corpus_store().load(context.session_id)
+                    if loaded_c is not None and loaded_c.has_evidence:
+                        active_corpus = loaded_c
+
+            user_memory_digest: dict[str, Any] = {"available": False}
+            subj_key = str(getattr(context, "subject_key", "") or "").strip()
+            sid_key = str(getattr(context, "session_id", "") or "").strip()
+            mem_rt = None
+            if subj_key or sid_key:
+                with suppress(Exception):
+                    mem_rt = get_user_memory_runtime()
+                    user_memory_digest = await mem_rt.load_user_memory_context(
+                        subj_key or None,
+                        session_id=sid_key or None,
+                        raw_user_id_for_favorites=subj_key or None,
+                    )
+
+            active_llm_caller = self._semantic_llm_caller or (
+                make_fast_json_llm_caller() if progress_sink is not None else None
+            )
+            session_mem_city = (
+                (active_corpus.target_city if active_corpus is not None and active_corpus.target_city else "")
+                or str(user_memory_digest.get("session_city") or "")
+                or str(getattr(context, "target_city", "") or "")
+            )
+            session_mem_district = (
+                active_corpus.target_district if active_corpus is not None and active_corpus.target_district else ""
+            )
+            lt_home_city = (
+                str(user_memory_digest.get("home_city") or "")
+                if user_memory_digest.get("available")
+                else ""
+            )
+            resolved_intent, llm_city_switched = await resolve_turn_intent_with_memory(
+                user_input,
+                session_city=session_mem_city,
+                session_district=session_mem_district,
+                home_city=lt_home_city,
+                prior_queries=(active_corpus.turn_queries if active_corpus is not None else ()),
+                llm_caller=active_llm_caller,
+            )
+            if resolved_intent.target_city:
+                context.target_city = resolved_intent.target_city
+
+            if mem_rt is not None and sid_key:
+                with suppress(Exception):
+                    await mem_rt.record_turn_and_extract_memories(
+                        subject_ref=subj_key or None,
+                        session_id=sid_key,
+                        role="user",
+                        content=user_input,
+                        target_city=context.target_city,
+                        turn_index=max(1, context.turn_count),
+                    )
+                    if not user_memory_digest.get("available"):
+                        user_memory_digest = await mem_rt.load_user_memory_context(
+                            subj_key or None,
+                            session_id=sid_key or None,
+                            raw_user_id_for_favorites=subj_key or None,
+                        )
+                        if not context.target_city and user_memory_digest.get("home_city"):
+                            context.target_city = str(user_memory_digest["home_city"])
+
             capability_names = self._effective_capabilities(session)
             capability_descriptors = self._effective_tool_capabilities(
                 session, capability_names
             )
+            if active_corpus is not None:
+                capability_names = frozenset((*capability_names, *SESSION_CORPUS_CAPABILITIES))
+                capability_descriptors = (*build_session_corpus_tool_descriptors(), *capability_descriptors)
+            wants_cross_session_recall = any(
+                w in user_input
+                for w in (
+                    "之前",
+                    "上次",
+                    "上回",
+                    "以前",
+                    "搜过",
+                    "查过",
+                    "收藏",
+                    "存过",
+                    "吃过",
+                    "去过",
+                    "历史",
+                    "上礼拜",
+                    "上周",
+                    "我平时",
+                    "按我口味",
+                    "按我的口味",
+                    "根据我的偏好",
+                )
+            )
+            if (subj_key or sid_key) and (user_memory_digest.get("available") or wants_cross_session_recall):
+                capability_names = frozenset((*capability_names, *USER_MEMORY_CAPABILITIES))
+                capability_descriptors = (*build_user_memory_tool_descriptors(), *capability_descriptors)
+
             port = ManagedMcpToolPort(
                 session,
                 capabilities=capability_names,
                 observation_recorder=recorder,
                 target_city=getattr(context, "target_city", None),
+                user_query=user_input,
+                llm_caller=active_llm_caller,
+                progress_sink=progress_sink,
+                session_corpus=active_corpus,
+                conversation_context=context,
+                resolved_intent=resolved_intent,
             )
             scheduler = self._scheduler or ActionScheduler(
                 tool_port=port,
@@ -483,8 +1458,8 @@ class AdaptiveFoodResearchWorkflow:
             )
             _bind_scheduler_port(scheduler, port, capability_names)
             loop = InvestigationLoop(
-                _FoodAwarePlanner(self._planner, self._domain_pack),
-                _FoodAwareCritic(self._critic, self._domain_pack),
+                _FoodAwarePlanner(self._planner, self._domain_pack, progress_sink),
+                _FoodAwareCritic(self._critic, self._domain_pack, progress_sink),
                 scheduler,
                 max_rounds=self._max_rounds,
                 budget=self._budget,
@@ -501,17 +1476,226 @@ class AdaptiveFoodResearchWorkflow:
                 tool_snapshot_ref=port.snapshot_ref,
                 capabilities=sorted(capability_names) if capability_names is not None else None,
             )
-            goal = self._goal(user_input, context, run_id)
+            goal = self._goal(
+                user_input,
+                context,
+                run_id,
+                session_memory=build_session_memory_digest(active_corpus, context),
+                user_long_term_memory=user_memory_digest,
+            )
             state = await loop.run(goal, run_id=run_id)
+            await port.flush_all_semantic_batches()
             transform_started = monotonic()
+            is_city_switched = bool(
+                llm_city_switched
+                or (
+                    active_corpus is not None
+                    and active_corpus.target_city
+                    and context.target_city
+                    and active_corpus.target_city != context.target_city
+                )
+            )
             adaptation = _adapt_observations(self._domain_pack, state.observations)
             adaptation = adaptation or FoodAdaptationResult()
+            # Auto-fallback for multi-turn same-city refine: when session_corpus has rich evidence
+            # from Turn 1, and Planner either skipped `session.corpus_search` or live XHS returned 0 notes,
+            # automatically execute `session.corpus_search` so Turn 2 filters & synthesizes coherently!
+            wants_corpus_reference = any(
+                cue in str(user_input or "")
+                for cue in (
+                    "从上面",
+                    "上面搜到",
+                    "上面推荐",
+                    "刚才",
+                    "上一轮",
+                    "这几家",
+                    "这里面",
+                    "从中",
+                    "从里面",
+                )
+            )
+            if (
+                active_corpus is not None
+                and active_corpus.has_evidence
+                and not is_city_switched
+                and not port.corpus_tool_invoked
+                and (
+                    wants_corpus_reference
+                    or (
+                        not _notes_from_adaptation(adaptation)
+                        and not adaptation.comments
+                        and not port.semantic_candidates
+                    )
+                )
+            ):
+                with suppress(Exception):
+                    auto_call, auto_cands, auto_profs = await execute_session_corpus_tool(
+                        "session.corpus_search",
+                        {"query": user_input},
+                        corpus=active_corpus,
+                        context=context,
+                        user_input=user_input,
+                        llm_caller=active_llm_caller,
+                    )
+                    port.corpus_tool_invoked = True
+                    if auto_profs:
+                        port.reused_corpus_profiles.extend(auto_profs)
+                    if auto_cands:
+                        port.semantic_batches_ran = True
+                        port.semantic_candidates = merge_semantic_candidates(
+                            [*port.semantic_candidates, *auto_cands],
+                            intent=port.intent,
+                        )
+                    auto_items = food_provider_items(auto_call.data, operation="notes.search")
+                    if auto_items:
+                        auto_env = ObservationEnvelope(
+                            observation_id=f"{run_id}:auto_corpus:0",
+                            source="xhs",
+                            operation="notes.search",
+                            items=auto_items,
+                            data=auto_call.data if isinstance(auto_call.data, Mapping) else {"items": list(auto_items)},
+                            metadata={"corpus_reused": True, "auto_fallback": True},
+                            raw_payload=auto_call.data,
+                            completeness="complete",
+                        )
+                        re_auto = _adapt_observations(
+                            self._domain_pack,
+                            (*adaptation.observations, auto_env),
+                        )
+                        if re_auto is not None:
+                            adaptation = re_auto
+
+            if port.reused_corpus_profiles:
+                reused_dp_envs = tuple(
+                    ObservationEnvelope(
+                        observation_id=f"{run_id}:corpus_dp:{idx}",
+                        source="dianping",
+                        operation="places.detail",
+                        items=(dict(rp),),
+                        data={"items": [dict(rp)]},
+                        metadata={
+                            "shop_id": str(rp.get("provider_id") or rp.get("shop_id") or ""),
+                            "provider_id": str(rp.get("provider_id") or rp.get("shop_id") or ""),
+                            "shop_name": str(rp.get("name") or ""),
+                            "corpus_reused": True,
+                        },
+                        raw_payload={"items": [dict(rp)]},
+                        completeness="complete",
+                    )
+                    for idx, rp in enumerate(port.reused_corpus_profiles)
+                )
+                re_with_dp = _adapt_observations(
+                    self._domain_pack, (*adaptation.observations, *reused_dp_envs)
+                )
+                if re_with_dp is not None:
+                    adaptation = re_with_dp
             adaptation = _merge_model_findings(
                 self._domain_pack,
                 adaptation,
                 findings=state.findings,
                 controversies=state.controversies,
             )
+            await port.flush_all_semantic_batches()
+            if active_llm_caller is not None and adaptation.comments and (not port.corpus_tool_invoked or port.external_xhs_invoked):
+                fallback_comm_rows: list[dict[str, Any]] = []
+                for c in adaptation.comments:
+                    if not isinstance(c, Mapping):
+                        continue
+                    nid_val = str(c.get("note_id") or "")
+                    if nid_val.startswith("corpus_"):
+                        continue
+                    ct_val = str(c.get("text") or c.get("content") or "").strip()
+                    if not is_substantive_diner_comment(ct_val):
+                        continue
+                    cid_val = str(c.get("comment_id") or c.get("id") or "")
+                    dedup_ref = (
+                        f"xhs:note:{nid_val}:comment:{cid_val}"
+                        if nid_val and cid_val
+                        else f"xhs:note:{nid_val}:{hash(ct_val)}"
+                    )
+                    if dedup_ref in port.processed_comment_refs:
+                        continue
+                    port.processed_comment_refs.add(dedup_ref)
+                    fallback_comm_rows.append(
+                        {
+                            "note_id": nid_val,
+                            "comment_id": cid_val,
+                            "text": ct_val,
+                            "evidence_ref": (
+                                f"xhs:note:{nid_val}:comment:{cid_val}"
+                                if nid_val and cid_val
+                                else ""
+                            ),
+                        }
+                    )
+                for b_start in range(0, len(fallback_comm_rows), 36):
+                    await port.flush_semantic_comment_batch(fallback_comm_rows[b_start : b_start + 36])
+
+            is_city_switched = bool(
+                llm_city_switched
+                or (
+                    active_corpus is not None
+                    and active_corpus.target_city
+                    and context.target_city
+                    and active_corpus.target_city != context.target_city
+                )
+            )
+            if active_corpus is not None and not is_city_switched:
+                # Safety net when Critic positively recommended a shop from session_memory in state.findings
+                # that was not yet materialized in port.semantic_candidates (while strictly ignoring negated/excluded mentions).
+                existing_skels = {
+                    homophone_skeleton(extract_brand_kernel(c.core_brand) or _clean_shop_name_for_match(c.core_brand))
+                    for c in port.semantic_candidates
+                }
+                endorsed_corpus_cands: list[SemanticShopCandidate] = []
+                positive_finding_stmts = [
+                    stmt
+                    for f in (state.findings or ())
+                    for stmt in (
+                        str(getattr(f, "statement", "") or (f.get("statement") if isinstance(f, Mapping) else f) or ""),
+                    )
+                    if stmt
+                    and not any(
+                        neg in stmt
+                        for neg in ("排除", "剔除", "不符", "不推荐", "避雷", "不宜", "偏甜", "清淡", "未选")
+                    )
+                ]
+                findings_blob = " ".join(positive_finding_stmts)
+                if findings_blob:
+                    for cdict in active_corpus.candidates:
+                        if cdict.get("polarity") == "avoid":
+                            continue
+                        cb = str(cdict.get("core_brand") or "").strip()
+                        kern = extract_brand_kernel(cb) or cb
+                        cskel = homophone_skeleton(kern or _clean_shop_name_for_match(cb))
+                        if cskel in existing_skels:
+                            continue
+                        if cb and (cb in findings_blob or (len(kern) >= 2 and kern in findings_blob)):
+                            endorsed_corpus_cands.append(SemanticShopCandidate.from_dict(cdict))
+                            port.corpus_tool_invoked = True
+                if endorsed_corpus_cands:
+                    port.semantic_candidates = merge_semantic_candidates(
+                        [*port.semantic_candidates, *endorsed_corpus_cands],
+                        intent=port.intent,
+                    )
+
+            if port.semantic_batches_ran:
+                adaptation = _apply_semantic_candidates_to_adaptation(
+                    adaptation,
+                    port.semantic_candidates,
+                    intent=port.intent,
+                )
+
+            if progress_sink is not None or self._semantic_llm_caller is not None:
+                adaptation = await self._hydrate_top_dianping_candidates(
+                    adaptation,
+                    port=port,
+                    capability_names=capability_names,
+                    authority_platforms=authority.platforms,
+                    findings=state.findings,
+                    controversies=state.controversies,
+                    run_id=run_id,
+                )
             adaptation = await self._persist_projection(adaptation)
             recorder.emit(
                 TelemetryObservationKind.EVIDENCE_TRANSFORM,
@@ -525,7 +1709,74 @@ class AdaptiveFoodResearchWorkflow:
                     "classification": "food_projection",
                 },
             )
-            execution = self._project(state, adaptation, context, run_id)
+            execution = self._project(
+                state,
+                adaptation,
+                context,
+                run_id,
+                intent=port.intent,
+                semantic_candidates=tuple(port.semantic_candidates),
+                corpus_reused=port.corpus_tool_invoked,
+                external_xhs_crawled=port.external_xhs_invoked,
+            )
+            if (
+                not execution.response.recommendations
+                and active_corpus is not None
+                and active_corpus.recommendations
+                and not is_city_switched
+            ):
+                with suppress(Exception):
+                    salvaged_recs = [
+                        _recommendation_from_corpus_dict(rdict)
+                        for rdict in active_corpus.recommendations.values()
+                        if isinstance(rdict, Mapping)
+                        and rdict.get("name")
+                        and not FoodAdaptivePack.is_invalid_shop_name(str(rdict["name"]))
+                    ]
+                    if salvaged_recs:
+                        execution.response.recommendations = salvaged_recs
+                        execution.response.status = "ok"
+                        execution.response.error_message = None
+                        names_prev = "、".join(r.name for r in salvaged_recs[:4])
+                        execution.response.summary = (
+                            f"结合本会话已采集的 {len(active_corpus.notes)} 篇笔记与 "
+                            f"{len(active_corpus.comments)} 条食客评论，为您筛选并保留 "
+                            f"{len(salvaged_recs)} 家契合候选门店（含 {names_prev} 等）。"
+                        )
+                        if isinstance(execution.response.research_metadata, dict):
+                            execution.response.research_metadata["corpusReused"] = True
+                        context.last_recommendations = {
+                            r.name: r.to_dict() for r in salvaged_recs
+                        }
+                        context.last_summary = execution.response.summary
+            if (subj_key or sid_key) and execution.response.recommendations:
+                with suppress(Exception):
+                    reranked = await get_user_memory_runtime().rerank_recommendations_for_user(
+                        execution.response.recommendations,
+                        subject_ref=subj_key or None,
+                        current_user_input=user_input,
+                    )
+                    execution.response.recommendations = reranked
+                    context.last_recommendations = {r.name: r.to_dict() for r in reranked}
+            if getattr(context, "session_id", ""):
+                with suppress(Exception):
+                    await append_execution_to_session_corpus(
+                        context.session_id,
+                        user_input,
+                        context,
+                        execution,
+                        semantic_candidates=port.semantic_candidates,
+                    )
+                with suppress(Exception):
+                    if execution.response.summary:
+                        await get_user_memory_runtime().record_turn_and_extract_memories(
+                            subject_ref=subj_key or None,
+                            session_id=context.session_id,
+                            role="assistant",
+                            content=execution.response.summary,
+                            target_city=context.target_city,
+                            turn_index=max(1, context.turn_count),
+                        )
             terminal_outcome = _telemetry_outcome(execution.run.outcome)
             recorder.terminal(
                 outcome=terminal_outcome,
@@ -696,6 +1947,751 @@ class AdaptiveFoodResearchWorkflow:
             for name in sorted(names)
         )
 
+    async def _hydrate_top_dianping_candidates(
+        self,
+        adaptation: FoodAdaptationResult,
+        *,
+        port: ManagedMcpToolPort,
+        capability_names: frozenset[str] | None,
+        authority_platforms: Sequence[PlatformChannel] = (),
+        findings: Iterable[Any] = (),
+        controversies: Iterable[Any] = (),
+        run_id: str = "run",
+    ) -> FoodAdaptationResult:
+        """Bounded live hydration of Dianping authoritative store details for top XHS-comment candidates."""
+        caps = capability_names or frozenset()
+        has_search = any(c in caps for c in ("places.search", "dianping.places.search"))
+        has_reviews = any(c in caps for c in ("reviews.search", "dianping.reviews.search"))
+        has_detail = any(c in caps for c in ("places.detail", "dianping.places.detail"))
+        has_candidates = any(
+            ent.get("entity_type") == FoodEntityType.SHOP.value
+            and ent.get("candidate")
+            and not ent.get("rejected")
+            for ent in adaptation.entities
+        )
+        if not (has_search or has_reviews or has_detail):
+            adaptation = await self._fallback_hydrate_from_db_cache(
+                adaptation,
+                port=port,
+                findings=findings,
+                controversies=controversies,
+                run_id=run_id,
+            )
+            if (
+                has_candidates
+                and not adaptation.profiles
+                and PlatformChannel.DIANPING in authority_platforms
+                and port.snapshot_ref is not None
+            ):
+                missing_dp_gap = ResearchGap(
+                    source="dianping",
+                    operation="places.detail",
+                    code="dianping_auth_or_challenge_required",
+                    message="大众点评账号待扫码或完成安全验证，暂无法补全门店实拍、价格、评分与地理位置",
+                    retryable=True,
+                )
+                return replace(adaptation, gaps=(*adaptation.gaps, missing_dp_gap))
+            return adaptation
+
+        extra_envelopes: list[ObservationEnvelope] = []
+        hydration_gaps: list[ResearchGap] = []
+        sem = asyncio.Semaphore(1)
+        dianping_challenged = False
+        challenge_reason_msg = ""
+        challenge_url_found: str | None = None
+        _challenge_url_re = re.compile(
+            r"https?://(?:verify\.meituan\.com|(?:www\.|m\.)?dianping\.com)[^\s\"'<>]+",
+            re.IGNORECASE,
+        )
+
+        def _is_challenge_blocked(call_obj: SourceCall) -> tuple[bool, str, str | None]:
+            parts: list[str] = []
+            extracted_url: str | None = None
+            for raw_attr in (
+                getattr(call_obj, "error_code", None),
+                getattr(call_obj, "error_message", None),
+                getattr(call_obj, "error", None),
+            ):
+                if raw_attr:
+                    parts.append(str(raw_attr))
+            if isinstance(call_obj.data, Mapping):
+                c_url = call_obj.data.get("challenge_url")
+                if isinstance(c_url, str) and c_url.strip():
+                    extracted_url = c_url.strip()
+                for dk in ("error", "message", "detail"):
+                    if call_obj.data.get(dk):
+                        parts.append(str(call_obj.data[dk]))
+                sc = call_obj.data.get("structuredContent")
+                if isinstance(sc, Mapping):
+                    if not extracted_url and isinstance(sc.get("challenge_url"), str) and sc["challenge_url"].strip():
+                        extracted_url = sc["challenge_url"].strip()
+                    if sc.get("error"):
+                        parts.append(str(sc["error"]))
+            raw_joined = " ".join(parts).strip()
+            if not extracted_url and raw_joined:
+                m_url = _challenge_url_re.search(raw_joined)
+                if m_url:
+                    extracted_url = m_url.group(0).rstrip(").,;]")
+            joined = raw_joined.casefold()
+            if any(
+                kw in joined
+                for kw in (
+                    "interactive verification",
+                    "challenge",
+                    "not authenticated",
+                    "authentication",
+                    "cookie expired",
+                    "reauth",
+                )
+            ):
+                return True, (raw_joined or "大众点评需完成安全验证或重新扫码登录"), extracted_url
+            return False, "", None
+
+        def _candidate_rank_key(ent: Mapping[str, Any]) -> tuple[int, int, int, int]:
+            is_cross = 1 if ent.get("is_cross_district") else 0
+            geo_tier = 0 if is_cross else (2 if ent.get("resolved_district") == port.intent.target_district and port.intent.target_district else 1)
+            is_critic = 1 if ent.get("source") in {"model_critic", "llm_semantic"} else 0
+            comm_refs = len(ent.get("raw_comment_refs") or ())
+            ev_refs = len(ent.get("evidence_refs") or ())
+            return (geo_tier, is_critic, comm_refs, ev_refs)
+
+        ranked_shop_entities = sorted(
+            (
+                ent
+                for ent in adaptation.entities
+                if ent.get("entity_type") == FoodEntityType.SHOP.value
+                and not ent.get("rejected")
+                and ent.get("status") != "rejected"
+            ),
+            key=_candidate_rank_key,
+            reverse=True,
+        )
+
+        pinned_dp_decisions: dict[str, dict[str, Any]] = {}
+
+        # Phase 1: Dual-query location-aware Dianping recall + hybrid/LLM batch entity linking (up to 8 candidates)
+        if has_search:
+            profiles_map = {
+                str(item.get("entity_id")): item
+                for item in adaptation.profiles
+                if isinstance(item, Mapping)
+            }
+            cands_for_dp: list[SemanticShopCandidate] = []
+            ent_id_by_brand: dict[str, str] = {}
+            seen_cand_kernels: set[str] = set()
+            sem_by_kernel = {
+                homophone_skeleton(extract_brand_kernel(sc.core_brand)): sc
+                for sc in port.semantic_candidates
+                if sc.polarity in {"recommend", "mixed"}
+            }
+
+            for ent in ranked_shop_entities:
+                if not ent.get("candidate"):
+                    continue
+                sname = FoodAdaptivePack.normalize_extracted_shop_name(str(ent.get("name") or "").strip())
+                if not sname or FoodAdaptivePack.is_invalid_shop_name(sname):
+                    continue
+                k_skel = homophone_skeleton(extract_brand_kernel(sname) or _clean_shop_name_for_match(sname))
+                if not k_skel or k_skel in seen_cand_kernels:
+                    continue
+                seen_cand_kernels.add(k_skel)
+                eid = str(ent.get("entity_id") or "")
+                existing_pid = str(ent.get("provider_id") or "").strip()
+                mp, me = _match_dianping_profile_or_entity(
+                    sname,
+                    eid,
+                    profiles_map,
+                    adaptation.entities,
+                    provider_id=existing_pid or None,
+                    aliases=tuple(_string_values(ent.get("aliases"))),
+                )
+                if mp is not None or (me is not None and existing_pid):
+                    continue
+                sem_obj = sem_by_kernel.get(k_skel) or SemanticShopCandidate(
+                    core_brand=sname,
+                    aliases=list(_string_values(ent.get("aliases"))) or [sname],
+                    district_hints=list(_string_values(ent.get("district_hints"))),
+                    landmark_hints=list(_string_values(ent.get("landmark_hints"))),
+                    inferred_category=str(ent.get("inferred_category") or ""),
+                    resolved_district=str(ent.get("resolved_district") or ""),
+                    is_cross_district=bool(ent.get("is_cross_district")),
+                    cross_district_label=str(ent.get("cross_district_label") or ""),
+                )
+                cands_for_dp.append(sem_obj)
+                ent_id_by_brand[sem_obj.core_brand] = eid
+                if len(cands_for_dp) >= 8:
+                    break
+
+            dp_hits_by_brand: dict[str, list[Mapping[str, Any]]] = {}
+
+            async def _search_shop_smart(cand_obj: SemanticShopCandidate) -> list[ObservationEnvelope]:
+                nonlocal dianping_challenged, challenge_reason_msg, challenge_url_found
+                envs: list[ObservationEnvelope] = []
+                if dianping_challenged:
+                    return envs
+                queries = build_dianping_search_queries(cand_obj, port.intent)
+                collected_rows: list[Mapping[str, Any]] = []
+                if port.progress_sink is not None:
+                    loc_hint = (
+                        cand_obj.landmark_hints[0]
+                        if cand_obj.landmark_hints
+                        else cand_obj.district_hints[0]
+                        if cand_obj.district_hints
+                        else ""
+                    )
+                    verify_lbl = f"{cand_obj.core_brand}" + (f"（{loc_hint}）" if loc_hint else "")
+                    await _notify(
+                        port.progress_sink,
+                        "tool_item",
+                        step="step5",
+                        item_type="shop_verifying",
+                        item_id=f"dp:places.search:{cand_obj.core_brand}",
+                        title=f"核验商户：{verify_lbl}",
+                        done=False,
+                        active=True,
+                        message=f"正在大众点评检索并核对位置：{verify_lbl}",
+                    )
+                async with sem:
+                    for q_idx, kw in enumerate(queries):
+                        if dianping_challenged:
+                            break
+                        with suppress(Exception):
+                            dp_search_args: dict[str, Any] = {
+                                "keyword": kw,
+                                "_silent_progress": True,
+                            }
+                            if port.intent.target_city:
+                                dp_search_args["city"] = port.intent.target_city
+                            elif cand_obj.district_hints:
+                                dp_search_args["city"] = cand_obj.district_hints[0]
+                            call = await asyncio.wait_for(
+                                port.call(
+                                    "places.search",
+                                    dp_search_args,
+                                ),
+                                timeout=14.0,
+                            )
+                            blocked, reason_txt, c_url = _is_challenge_blocked(call)
+                            if blocked:
+                                dianping_challenged = True
+                                challenge_reason_msg = reason_txt
+                                if c_url and not challenge_url_found:
+                                    challenge_url_found = c_url
+                                break
+                            if call.success and not (
+                                isinstance(call.data, Mapping) and call.data.get("is_error")
+                            ):
+                                rows = [
+                                    r
+                                    for r in food_provider_items(call.data, operation="places.search")
+                                    if isinstance(r, Mapping)
+                                ]
+                                collected_rows.extend(rows)
+                                aid = f"{run_id}:hydrate:search:{_clean_shop_name_for_match(cand_obj.core_brand)}:{q_idx}"
+                                envs.append(_source_call_envelope(call, None, aid))
+                                plausible_cnt = sum(
+                                    1
+                                    for r in collected_rows
+                                    if brand_similarity(
+                                        cand_obj.core_brand,
+                                        str(r.get("name") or r.get("shop_name") or ""),
+                                        cand_obj.aliases,
+                                    )
+                                    >= 0.55
+                                )
+                                if plausible_cnt >= 2:
+                                    break
+                dp_hits_by_brand[cand_obj.core_brand] = collected_rows
+                return envs
+
+            if cands_for_dp:
+                search_env_lists = await asyncio.gather(*(_search_shop_smart(c) for c in cands_for_dp))
+                for env_list in search_env_lists:
+                    extra_envelopes.extend(env_list)
+
+                if not dianping_challenged:
+                    decisions = await resolve_dianping_matches_batch(
+                        cands_for_dp,
+                        dp_hits_by_brand,
+                        intent=port.intent,
+                        llm_caller=port.llm_caller,
+                    )
+                    for cand_obj in cands_for_dp:
+                        dec = decisions.get(cand_obj.core_brand)
+                        target_eid = ent_id_by_brand.get(cand_obj.core_brand, "")
+                        if dec and dec.matched_shop_id and dec.matched_item is not None:
+                            pinned_dp_decisions[target_eid] = {
+                                "provider_id": dec.matched_shop_id,
+                                "dianping_matched_name": dec.matched_shop_name,
+                                "structured_fields": dict(dec.matched_item),
+                                "resolved_district": dec.resolved_district,
+                                "is_cross_district": dec.is_cross_district,
+                                "cross_district_label": dec.cross_district_label,
+                            }
+                            if port.progress_sink is not None:
+                                hit = dec.matched_item
+                                rating = hit.get("rating") or hit.get("score")
+                                price = hit.get("average_price") or hit.get("avg_price") or hit.get("price")
+                                addr_p = str(
+                                    dec.cross_district_label
+                                    or hit.get("region")
+                                    or hit.get("business_area")
+                                    or hit.get("address")
+                                    or ""
+                                ).strip()
+                                disp_name = (
+                                    f"{cand_obj.core_brand} → {dec.matched_shop_name}"
+                                    if _clean_shop_name_for_match(cand_obj.core_brand) != _clean_shop_name_for_match(dec.matched_shop_name)
+                                    else dec.matched_shop_name
+                                )
+                                bits = [disp_name]
+                                if rating:
+                                    bits.append(f"★{rating}")
+                                if price:
+                                    bits.append(f"¥{price}/人")
+                                if addr_p:
+                                    bits.append(_truncate(addr_p, 16))
+                                port.streamed_dp_keys.add(cand_obj.core_brand)
+                                await _notify(
+                                    port.progress_sink,
+                                    "tool_item",
+                                    step="step5",
+                                    item_type="shop_verified",
+                                    item_id=f"dp:places.search:{cand_obj.core_brand}",
+                                    title=" · ".join(bits),
+                                    done=True,
+                                    active=False,
+                                    message=f"已对齐 {len(port.streamed_dp_keys)} 家大众点评真实门店与位置",
+                                )
+                        else:
+                            pinned_dp_decisions[target_eid] = {
+                                "dp_unmatched": True,
+                                "resolved_district": cand_obj.resolved_district,
+                                "is_cross_district": cand_obj.is_cross_district,
+                                "cross_district_label": cand_obj.cross_district_label,
+                            }
+                            if port.progress_sink is not None:
+                                await _notify(
+                                    port.progress_sink,
+                                    "tool_item",
+                                    step="step5",
+                                    item_type="shop_verified",
+                                    item_id=f"dp:places.search:{cand_obj.core_brand}",
+                                    title=f"{cand_obj.core_brand} · 大众点评未收录同名同址店（保留食客评论证据）",
+                                    done=True,
+                                    active=False,
+                                )
+
+                if extra_envelopes:
+                    merged_obs = (*adaptation.observations, *extra_envelopes)
+                    re_adapted = _adapt_observations(self._domain_pack, merged_obs)
+                    if re_adapted is not None:
+                        adaptation = _merge_model_findings(
+                            self._domain_pack,
+                            re_adapted,
+                            findings=findings,
+                            controversies=controversies,
+                        )
+                        if port.semantic_batches_ran:
+                            adaptation = _apply_semantic_candidates_to_adaptation(
+                                adaptation,
+                                port.semantic_candidates,
+                                intent=port.intent,
+                            )
+                        adaptation = _apply_pinned_dianping_decisions(adaptation, pinned_dp_decisions)
+
+        adaptation = await self._fallback_hydrate_from_db_cache(
+            adaptation,
+            port=port,
+            findings=findings,
+            controversies=controversies,
+            run_id=run_id,
+        )
+        if dianping_challenged:
+            note_platform_challenge("dianping", challenge_url=challenge_url_found)
+            hydration_gaps.append(
+                ResearchGap(
+                    source="dianping",
+                    operation="places.search",
+                    code="dianping_challenge_required",
+                    message=(
+                        "大众点评触发安全验证或登录过期，暂无法拉取权威图片、价格、评分与地址；"
+                        "请在左下角点击「点评」完成扫码验证后重试"
+                        + (f"（{challenge_reason_msg}）" if challenge_reason_msg else "")
+                    ),
+                    retryable=True,
+                )
+            )
+
+        # Phase 2: Hydrate authoritative detail (photos, address, hours, phone, price, dishes) & reviews for top 6 candidates
+        if (has_reviews or has_detail) and not dianping_challenged:
+            profiles_map = {
+                str(item.get("entity_id")): item
+                for item in adaptation.profiles
+                if isinstance(item, Mapping)
+            }
+            ranked_after_search = sorted(
+                (
+                    ent
+                    for ent in adaptation.entities
+                    if ent.get("entity_type") == FoodEntityType.SHOP.value
+                    and not ent.get("rejected")
+                    and ent.get("status") != "rejected"
+                ),
+                key=_candidate_rank_key,
+                reverse=True,
+            )
+            targets_to_enrich: list[tuple[str, str, bool, bool]] = []
+            seen_shop_ids: set[str] = set()
+
+            def _collect_targets(only_candidates: bool) -> None:
+                for ent in ranked_after_search:
+                    if len(targets_to_enrich) >= 6:
+                        return
+                    if only_candidates and not ent.get("candidate"):
+                        continue
+                    if ent.get("dp_unmatched"):
+                        continue
+                    sname = str(ent.get("name") or "").strip()
+                    if not sname or FoodAdaptivePack.is_invalid_shop_name(sname):
+                        continue
+                    eid = str(ent.get("entity_id") or "")
+                    pinned_pid = str(ent.get("provider_id") or "").strip()
+                    mp, me = _match_dianping_profile_or_entity(
+                        sname,
+                        eid,
+                        profiles_map,
+                        adaptation.entities,
+                        provider_id=pinned_pid or None,
+                        aliases=tuple(_string_values(ent.get("aliases"))),
+                    )
+                    sf = (
+                        (me.get("structured_fields") if me else None)
+                        or (ent.get("structured_fields") if isinstance(ent.get("structured_fields"), Mapping) else None)
+                        or {}
+                    )
+                    if not isinstance(sf, Mapping):
+                        sf = {}
+                    shop_id = str(
+                        pinned_pid
+                        or (mp or {}).get("provider_id")
+                        or sf.get("shop_id")
+                        or (me or {}).get("provider_id")
+                        or ""
+                    ).strip()
+                    if not shop_id or shop_id in seen_shop_ids:
+                        continue
+                    resolved_name = str(
+                        ent.get("dianping_matched_name")
+                        or (me.get("name") if me else None)
+                        or (mp or {}).get("name")
+                        or sf.get("name")
+                        or sname
+                    )
+                    mp_stage = str((mp or {}).get("profile_stage") or (mp or {}).get("stage") or "")
+                    has_full_detail = mp_stage == "detail" or bool(
+                        (mp or {}).get("opening_hours")
+                        or (mp or {}).get("business_hours")
+                        or (mp or {}).get("photos")
+                    )
+                    need_detail = has_detail and not has_full_detail
+                    need_reviews = has_reviews and not bool((mp or {}).get("review_items"))
+                    if need_reviews or need_detail:
+                        seen_shop_ids.add(shop_id)
+                        targets_to_enrich.append((shop_id, resolved_name, need_reviews, need_detail))
+
+            _collect_targets(only_candidates=True)
+            if not targets_to_enrich:
+                _collect_targets(only_candidates=False)
+
+            phase2_envelopes: list[ObservationEnvelope] = []
+
+            async def _enrich_shop(
+                shop_id: str,
+                shop_name: str,
+                need_rev: bool,
+                need_det: bool,
+            ) -> list[ObservationEnvelope]:
+                nonlocal dianping_challenged, challenge_reason_msg, challenge_url_found
+                out_envs: list[ObservationEnvelope] = []
+                if dianping_challenged:
+                    return out_envs
+                async with sem:
+                    if dianping_challenged:
+                        return out_envs
+                    if need_det:
+                        with suppress(Exception):
+                            dcall = await asyncio.wait_for(
+                                port.call(
+                                    "places.detail",
+                                    {"shop_id": shop_id, "_shop_name": shop_name},
+                                ),
+                                timeout=14.0,
+                            )
+                            blocked, reason_txt, c_url = _is_challenge_blocked(dcall)
+                            if blocked:
+                                dianping_challenged = True
+                                challenge_reason_msg = reason_txt
+                                if c_url and not challenge_url_found:
+                                    challenge_url_found = c_url
+                                return out_envs
+                            if dcall.success and not (
+                                isinstance(dcall.data, Mapping) and dcall.data.get("is_error")
+                            ):
+                                enriched_meta = {
+                                    **dict(dcall.metadata),
+                                    "shop_id": shop_id,
+                                    "provider_id": shop_id,
+                                    "shop_name": shop_name,
+                                    "entity_name": shop_name,
+                                }
+                                dcall = dcall.model_copy(update={"metadata": enriched_meta})
+                                out_envs.append(
+                                    _source_call_envelope(
+                                        dcall,
+                                        None,
+                                        f"{run_id}:hydrate:detail:{shop_id}",
+                                    )
+                                )
+                    if need_rev and not dianping_challenged:
+                        with suppress(Exception):
+                            rcall = await asyncio.wait_for(
+                                port.call(
+                                    "reviews.search",
+                                    {
+                                        "shop_id": shop_id,
+                                        "max_pages": 1,
+                                        "limit": 8,
+                                        "hydrate_details": False,
+                                        "_shop_name": shop_name,
+                                    },
+                                ),
+                                timeout=16.0,
+                            )
+                            blocked, reason_txt, c_url = _is_challenge_blocked(rcall)
+                            if blocked:
+                                dianping_challenged = True
+                                challenge_reason_msg = reason_txt
+                                if c_url and not challenge_url_found:
+                                    challenge_url_found = c_url
+                                return out_envs
+                            if rcall.success and not (
+                                isinstance(rcall.data, Mapping) and rcall.data.get("is_error")
+                            ):
+                                enriched_meta = {
+                                    **dict(rcall.metadata),
+                                    "shop_id": shop_id,
+                                    "provider_id": shop_id,
+                                    "shop_name": shop_name,
+                                    "entity_name": shop_name,
+                                }
+                                rcall = rcall.model_copy(update={"metadata": enriched_meta})
+                                out_envs.append(
+                                    _source_call_envelope(
+                                        rcall,
+                                        None,
+                                        f"{run_id}:hydrate:reviews:{shop_id}",
+                                    )
+                                )
+                return out_envs
+
+            if targets_to_enrich:
+                batches = await asyncio.gather(
+                    *(_enrich_shop(sid, sname, nr, nd) for sid, sname, nr, nd in targets_to_enrich)
+                )
+                for batch in batches:
+                    phase2_envelopes.extend(batch)
+                if phase2_envelopes:
+                    merged_obs = (*adaptation.observations, *phase2_envelopes)
+                    re_adapted = _adapt_observations(self._domain_pack, merged_obs)
+                    if re_adapted is not None:
+                        adaptation = _merge_model_findings(
+                            self._domain_pack,
+                            re_adapted,
+                            findings=findings,
+                            controversies=controversies,
+                        )
+                        if port.semantic_batches_ran:
+                            adaptation = _apply_semantic_candidates_to_adaptation(
+                                adaptation,
+                                port.semantic_candidates,
+                                intent=port.intent,
+                            )
+                        adaptation = _apply_pinned_dianping_decisions(adaptation, pinned_dp_decisions)
+                if dianping_challenged and not hydration_gaps:
+                    note_platform_challenge("dianping", challenge_url=challenge_url_found)
+                    hydration_gaps.append(
+                        ResearchGap(
+                            source="dianping",
+                            operation="places.detail",
+                            code="dianping_challenge_required",
+                            message="大众点评触发安全验证，部分门店权威详情未能补全",
+                            retryable=True,
+                        )
+                    )
+
+        if hydration_gaps:
+            adaptation = replace(adaptation, gaps=(*adaptation.gaps, *hydration_gaps))
+        return adaptation
+
+    async def _fallback_hydrate_from_db_cache(
+        self,
+        adaptation: FoodAdaptationResult,
+        *,
+        port: ManagedMcpToolPort,
+        findings: Iterable[Any] = (),
+        controversies: Iterable[Any] = (),
+        run_id: str = "run",
+    ) -> FoodAdaptationResult:
+        """Reuse verified Dianping store records from local ``restaurants`` table when live MCP hits verification."""
+        unhydrated_entities = [
+            ent
+            for ent in adaptation.entities
+            if isinstance(ent, Mapping)
+            and ent.get("entity_type") == FoodEntityType.SHOP.value
+            and ent.get("candidate")
+            and not ent.get("rejected")
+            and ent.get("status") != "rejected"
+            and not ent.get("provider_id")
+        ]
+        if not unhydrated_entities:
+            return adaptation
+
+        brand_terms: list[str] = []
+        for ent in unhydrated_entities:
+            nm = FoodAdaptivePack.normalize_extracted_shop_name(str(ent.get("name") or "").strip())
+            if nm and nm not in brand_terms:
+                brand_terms.append(nm)
+            kern = extract_brand_kernel(nm)
+            if len(kern) >= 2 and kern not in brand_terms:
+                brand_terms.append(kern)
+            skel = homophone_skeleton(kern) if len(kern) >= 2 else ""
+            if len(skel) >= 2 and skel not in brand_terms:
+                brand_terms.append(skel)
+            for al in _string_values(ent.get("aliases")):
+                al_clean = str(al).strip()
+                if len(al_clean) >= 2 and al_clean not in brand_terms:
+                    brand_terms.append(al_clean)
+
+        if not brand_terms:
+            return adaptation
+
+        cached_rows: list[dict[str, Any]] = []
+        with suppress(Exception):
+            storage = await get_user_storage_service()
+            cached_rows = await storage.search_cached_dianping_restaurants(
+                brand_terms,
+                city=port.intent.target_city or port.target_city or "",
+            )
+        if not cached_rows:
+            return adaptation
+
+        sem_by_kernel = {
+            homophone_skeleton(extract_brand_kernel(sc.core_brand)): sc
+            for sc in port.semantic_candidates
+            if sc.polarity in {"recommend", "mixed"}
+        }
+        cache_envelopes: list[ObservationEnvelope] = []
+        cache_decisions: dict[str, dict[str, Any]] = {}
+
+        for ent in unhydrated_entities:
+            eid = str(ent.get("entity_id") or "")
+            sname = FoodAdaptivePack.normalize_extracted_shop_name(str(ent.get("name") or "").strip())
+            if not sname:
+                continue
+            k_skel = homophone_skeleton(extract_brand_kernel(sname) or _clean_shop_name_for_match(sname))
+            cand_obj = sem_by_kernel.get(k_skel) or SemanticShopCandidate(
+                core_brand=sname,
+                aliases=list(_string_values(ent.get("aliases"))) or [sname],
+                district_hints=list(_string_values(ent.get("district_hints"))),
+                landmark_hints=list(_string_values(ent.get("landmark_hints"))),
+                inferred_category=str(ent.get("inferred_category") or ""),
+            )
+            best_sc = 0.0
+            best_row: dict[str, Any] | None = None
+            best_dist = ""
+            best_cross = False
+            best_lbl = ""
+            for row in cached_rows:
+                sc, r_dist, is_cross, cross_lbl = score_dianping_hit(cand_obj, row, port.intent)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_row = row
+                    best_dist = r_dist
+                    best_cross = is_cross
+                    best_lbl = cross_lbl
+            if best_row is None or best_sc < 0.72:
+                continue
+
+            pid = str(best_row.get("provider_id") or best_row.get("shop_id") or "")
+            m_name = str(best_row.get("name") or sname)
+            cache_decisions[eid] = {
+                "provider_id": pid,
+                "dianping_matched_name": m_name,
+                "structured_fields": dict(best_row),
+                "resolved_district": best_dist or cand_obj.resolved_district,
+                "is_cross_district": best_cross,
+                "cross_district_label": best_lbl,
+                "dp_unmatched": False,
+            }
+            cache_envelopes.append(
+                ObservationEnvelope(
+                    observation_id=f"{run_id}:db_cache:{_clean_shop_name_for_match(sname)}",
+                    source="dianping",
+                    operation="places.detail",
+                    items=(dict(best_row),),
+                    data={"items": [dict(best_row)]},
+                    metadata={"shop_id": pid, "provider_id": pid, "shop_name": m_name, "cached_from_db": True},
+                    raw_payload={"items": [dict(best_row)]},
+                    completeness="complete",
+                )
+            )
+            if port.progress_sink is not None:
+                rating = best_row.get("rating")
+                price = best_row.get("average_price")
+                addr_p = str(best_lbl or best_row.get("region") or best_row.get("address") or "").strip()
+                bits = [m_name]
+                if rating:
+                    bits.append(f"★{rating}")
+                if price:
+                    bits.append(f"¥{price}/人")
+                if addr_p:
+                    bits.append(_truncate(addr_p, 14))
+                bits.append("本地核验库")
+                port.streamed_dp_keys.add(sname)
+                await _notify(
+                    port.progress_sink,
+                    "tool_item",
+                    step="step5",
+                    item_type="shop_verified",
+                    item_id=f"dp:db_cache:{sname}",
+                    title=" · ".join(bits),
+                    done=True,
+                    active=False,
+                    message=f"已从本地核验库复用 {len(cache_decisions)} 家大众点评档案",
+                )
+
+        if not cache_envelopes:
+            return adaptation
+
+        merged_obs = (*adaptation.observations, *cache_envelopes)
+        re_adapted = _adapt_observations(self._domain_pack, merged_obs)
+        if re_adapted is not None:
+            adaptation = _merge_model_findings(
+                self._domain_pack,
+                re_adapted,
+                findings=findings,
+                controversies=controversies,
+            )
+            if port.semantic_batches_ran:
+                adaptation = _apply_semantic_candidates_to_adaptation(
+                    adaptation,
+                    port.semantic_candidates,
+                    intent=port.intent,
+                )
+            adaptation = _apply_pinned_dianping_decisions(adaptation, cache_decisions)
+        return adaptation
+
     async def _persist_projection(self, adaptation: FoodAdaptationResult) -> FoodAdaptationResult:
         """Commit each evidence/profile projection through its owning boundary."""
 
@@ -765,13 +2761,20 @@ class AdaptiveFoodResearchWorkflow:
         )
 
     @staticmethod
-    def _goal(user_input: str, context: ConversationContext, run_id: str) -> dict[str, Any]:
+    def _goal(
+        user_input: str,
+        context: ConversationContext,
+        run_id: str,
+        *,
+        session_memory: Mapping[str, Any] | None = None,
+        user_long_term_memory: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
         target_city = context.target_city
         augmented_objective = user_input.strip()
         if target_city and target_city not in augmented_objective:
             augmented_objective = f"{target_city} {augmented_objective}"
 
-        return {
+        goal_payload: dict[str, Any] = {
             "run_id": run_id,
             "objective": augmented_objective,
             "user_request": user_input,
@@ -785,6 +2788,11 @@ class AdaptiveFoodResearchWorkflow:
                 "turn_count": context.turn_count,
             },
         }
+        if session_memory is not None:
+            goal_payload["session_memory"] = dict(session_memory)
+        if user_long_term_memory is not None and user_long_term_memory.get("available"):
+            goal_payload["user_long_term_memory"] = dict(user_long_term_memory)
+        return goal_payload
 
     def _project(
         self,
@@ -792,11 +2800,30 @@ class AdaptiveFoodResearchWorkflow:
         adaptation: FoodAdaptationResult | None,
         context: ConversationContext,
         run_id: str,
+        *,
+        intent: UserIntentConstraint | None = None,
+        semantic_candidates: tuple[SemanticShopCandidate, ...] = (),
+        corpus_reused: bool = False,
+        external_xhs_crawled: bool = False,
     ) -> AdaptiveWorkflowExecution:
         adaptation = adaptation or FoodAdaptationResult()
-        profiles = tuple(_profile_contract(item) for item in adaptation.profiles)
+        rejected_by_critic = _critic_rejected_shop_names(state)
+        recommendations = _recommendations(
+            adaptation,
+            intent=intent,
+            rejected_names=rejected_by_critic,
+        )
+        raw_profiles = list(adaptation.profiles)
+        if not raw_profiles and recommendations:
+            for r in recommendations:
+                if (
+                    r.shop_profile
+                    and r.shop_profile.get("source") == "dianping"
+                    and r.shop_profile.get("status") == "complete"
+                ):
+                    raw_profiles.append(r.shop_profile)
+        profiles = tuple(_profile_contract(item) for item in raw_profiles)
         typed_profiles = tuple(_validate_profile(item) for item in profiles)
-        recommendations = _recommendations(adaptation)
         outcome = _outcome(state, adaptation)
         gaps = _merge_gaps((*state.gaps, *adaptation.gaps))
         notes = _notes_from_adaptation(adaptation)
@@ -843,6 +2870,8 @@ class AdaptiveFoodResearchWorkflow:
                 "coverage": adaptation.coverage.to_dict(),
                 "controversyCount": len(adaptation.controversies),
                 "shopProfileCount": len(typed_profiles),
+                "corpusReused": corpus_reused,
+                "externalXhsCrawled": external_xhs_crawled,
                 "evidenceSynthesis": synthesis,
             },
             gaps=[gap.model_dump(mode="json") for gap in gaps],
@@ -854,30 +2883,32 @@ class AdaptiveFoodResearchWorkflow:
         }
         context.last_summary = summary
 
-        # Extract and persist target_city into context for multi-turn awareness
-        city = None
-        for rec in recommendations:
-            if getattr(rec, "city", None):
-                city = rec.city
-                break
-        if not city:
-            for prof in typed_profiles:
-                if getattr(prof, "city", None):
-                    city = prof.city
-                    break
-        if not city and hasattr(state, "intent") and getattr(state.intent, "location", None):
-            city = state.intent.location
-        if not city and context.conversation_history:
-            for msg_item in (context.conversation_history[0], context.conversation_history[-1]):
-                query_text = str(msg_item.get("content", ""))
-                for candidate in ("连云港", "北京", "上海", "广州", "深圳", "成都", "杭州", "南京", "武汉", "重庆", "西安", "苏州", "天津", "长沙", "郑州", "青岛", "大连", "厦门", "三亚", "昆明"):
-                    if candidate in query_text:
-                        city = candidate
+        # Persist target_city into context for multi-turn awareness without letting
+        # default/fallback provider cities overwrite an already-resolved session city.
+        if not context.target_city:
+            city = None
+            if hasattr(state, "intent") and getattr(state.intent, "location", None):
+                city = _clean_target_city_value(state.intent.location)
+            if not city:
+                for rec in recommendations:
+                    cand_c = _clean_target_city_value(getattr(rec, "city", None))
+                    if cand_c:
+                        city = cand_c
                         break
-                if city:
-                    break
-        if city:
-            context.target_city = city
+            if not city:
+                for prof in typed_profiles:
+                    cand_c = _clean_target_city_value(getattr(prof, "city", None))
+                    if cand_c:
+                        city = cand_c
+                        break
+            if not city and context.conversation_history:
+                for msg_item in (context.conversation_history[-1], context.conversation_history[0]):
+                    parsed_c = parse_user_intent_constraints(str(msg_item.get("content", ""))).target_city
+                    if parsed_c:
+                        city = parsed_c
+                        break
+            if city:
+                context.target_city = city
 
         return AdaptiveWorkflowExecution(
             response=response,
@@ -885,6 +2916,7 @@ class AdaptiveFoodResearchWorkflow:
             intent=_intent_from_context(context),
             state=state,
             adaptation=adaptation,
+            semantic_candidates=semantic_candidates,
         )
 
 
@@ -1406,6 +3438,64 @@ def _observation_identity(value: Any) -> str | None:
     return None
 
 
+def _compact_observations_for_food_model(obs_seq: Iterable[Any]) -> tuple[Any, ...]:
+    trimmed_obs: list[Any] = []
+    for obs in obs_seq:
+        data = getattr(obs, "data", None) if not isinstance(obs, Mapping) else obs.get("data")
+        serialized_len = len(str(data)) if data is not None else 0
+        if serialized_len <= 10_000:
+            trimmed_obs.append(obs)
+            continue
+        compact_summary = {
+            "summary_note": "normalized in goal.food_projection",
+            "item_count": len(
+                food_provider_items(
+                    data,
+                    operation=str(
+                        getattr(obs, "capability", None)
+                        if not isinstance(obs, Mapping)
+                        else obs.get("capability") or ""
+                    ),
+                )
+            ),
+        }
+        if hasattr(obs, "model_copy"):
+            trimmed_obs.append(obs.model_copy(update={"data": compact_summary}))
+        elif hasattr(obs, "__dataclass_fields__"):
+            trimmed_obs.append(replace(obs, data=compact_summary))
+        elif isinstance(obs, Mapping):
+            copied = dict(obs)
+            copied["data"] = compact_summary
+            trimmed_obs.append(copied)
+        else:
+            trimmed_obs.append(obs)
+    return tuple(trimmed_obs)
+
+
+def _compact_state_for_food_model(state: Any) -> Any:
+    """Trim multi-hundred-KB raw MCP item arrays in state observations when Food claims are already projected.
+
+    Small test observations (< 10 KB) pass through untouched so contract tests
+    continue to inspect ``state.observations`` verbatim.
+    """
+
+    obs_seq = _state_observations(state)
+    if not obs_seq:
+        return state
+    trimmed_obs = _compact_observations_for_food_model(obs_seq)
+    if all(a is b for a, b in zip(obs_seq, trimmed_obs)):
+        return state
+    if hasattr(state, "model_copy"):
+        return state.model_copy(update={"observations": trimmed_obs})
+    if hasattr(state, "__dataclass_fields__"):
+        return replace(state, observations=trimmed_obs)
+    if isinstance(state, Mapping):
+        copied_state = dict(state)
+        copied_state["observations"] = list(trimmed_obs)
+        return copied_state
+    return state
+
+
 def _enrich_goal(
     goal: Any,
     adaptation: FoodAdaptationResult | None,
@@ -1429,11 +3519,62 @@ def _enrich_goal(
         "evidence_refs": [],
         "coverage": {},
     }
+    claims_list = projection.get("claims")
+    if isinstance(claims_list, list) and len(claims_list) > 45:
+        with_shops = [
+            c
+            for c in claims_list
+            if isinstance(c, Mapping)
+            and isinstance(c.get("attributes"), Mapping)
+            and c["attributes"].get("mentioned_shops")
+        ]
+        without_shops = [c for c in claims_list if c not in with_shops]
+        projection["claims"] = (with_shops + without_shops)[:45]
+    comments_list = projection.get("comments")
+    if isinstance(comments_list, list) and len(comments_list) > 25:
+        projection["comments"] = comments_list[:25]
+    refs_list = projection.get("evidence_refs")
+    if isinstance(refs_list, list) and len(refs_list) > 60:
+        projection["evidence_refs"] = refs_list[:60]
     if pack is not None:
         # The declaration is the Food Pack's policy surface.  It is included
         # on the first turn as well as later turns so the model can choose a
         # sensible source order without a fixed search workflow in the engine.
-        projection["domain_policy"] = pack.describe().to_dict()
+        domain_policy = dict(pack.describe().to_dict())
+        domain_policy["source_division_of_labor"] = {
+            "xhs": (
+                "小红书仅用于从真实食客评论区（comments.search / notes.search 的评论列表）"
+                "挖掘高口碑候选店名、真实食客优缺点反馈与避雷争议；严禁将博主营销标题或正文软文当作店铺详情，"
+                "且【绝对严禁】把评论区或会话记忆里已提取出的具体店名拼进 notes.search 去逐店搜索核验！"
+                "门店基础信息与真实性核验由循环结束后的大众点评自动补全阶段统一完成。"
+            ),
+            "dianping": (
+                "系统在 InvestigationLoop 结束（Critic 设 stop=true）后，会自动对排名前列的候选店批量执行"
+                "大众点评权威补全（places.search -> places.detail + 本地权威库兜底）。"
+                "因此，在循环内部无需因为 food_projection.profiles 为空或 follow_up_candidates 存在 places.search 而继续循环！"
+            ),
+            "session_memory_and_autonomous_tool_strategy": (
+                "【多轮意图理解与上下文复用/拓新自主决策准则（核心铁律）】：\n"
+                "1. Planner 首轮（round_index=0）工具选择准则——先看 goal.session_memory.available：\n"
+                "   - 当 goal.session_memory.available=false（首轮检索或已切换到不同城市）：直接调用精炼的 notes.search（2～3个核心词）。\n"
+                "   - 当 goal.session_memory.available=true（同城多轮会话！注意：session_memory 与 conversation_history 仅为索引文字，不会自动生成本轮推荐卡片，任何要保留或复用的历史门店都必须通过 session.corpus_search 或 session.shop_dossier 载入本轮证据流！）：\n"
+                "     (a) 【门店对比/单店细节追问】：仅调用 session.shop_dossier。\n"
+                "     (b) 【已有候选充足 -> 仅纯复用】：若 candidate_index 中已有 >=3 家可能契合本轮新条件的候选门店，且用户未要求额外再去搜新店/新商圈，第 0 轮【只输出 session.corpus_search】，严禁同时输出 notes.search！\n"
+                "     (c) 【已有候选不足(<3家) 或 混合拓新 -> 双工具并行】：若 candidate_index 中可能契合本轮条件的门店仅有 0～2 家（<3家），或者用户明确要求『保留旧店 + 再搜新店/新品类/新商圈』，第 0 轮【必须同时输出两个动作】：动作1 调用 session.corpus_search（挖掘长评论深处遗珠并把已有契合旧店载入本轮卡片流，绝不可漏调！）+ 动作2 调用精炼的 notes.search（2～3个核心词增量补采新店）！\n"
+                "2. Critic 轮末充足度与停止准则：\n"
+                "   - 只要当前 food_projection.entities 中 candidate=true 的契合候选门店已达到 >=3 家（或者对比/单店细节追问已拿到目标门店证据），"
+                "且用户明确要求的额外新店/新品类检索（若有）也已完成，【必须立即设 stop=true】！（大众点评补全会在 stop=true 后自动运行，切勿因 profiles 为空而设 stop=false！）\n"
+                "   - 若第 0 轮仅调用了 session.corpus_search，但筛出的契合候选门店 <3 家，则设 stop=false, replan_required=true，由第 1 轮调用 notes.search 增量补新！"
+            ),
+            "long_term_user_memory_and_travel_synergy": (
+                "【跨会话长期记忆与出行协同准则】：\n"
+                "1. 查看 goal.user_long_term_memory：若存在 hard_constraints（如不吃香菜/海鲜过敏/忌辛辣），必须在搜索词与 Critic 筛选中严格排除违禁品类；"
+                "若用户本轮未限定具体风味，优先结合其 taste_preferences 与 inferred_affinities 构造精炼搜索词。\n"
+                "2. 若用户明确追忆过往会话或收藏（如『我之前搜过/收藏过的那家烧烤叫啥』），调用 user.memory_search 跨会话召回。\n"
+                "3. 若当前工具池包含 ctrip_* 工具且用户同时询问高铁/航班/酒店住宿，可在检索美食的同时协同调用携程工具补全车次或酒店信息。"
+            ),
+        }
+        projection["domain_policy"] = domain_policy
         # The pack supplies bounded, domain-aware candidates as context.  The
         # model still owns the decision to emit them; this is not an implicit
         # second planner or an automatic provider call.
@@ -1539,7 +3680,867 @@ def _validate_profile(value: Mapping[str, Any]) -> Any:
         return ShopProfile(name=str(value.get("name") or value.get("entity_id") or "unknown"), source_payload=value)
 
 
-def _recommendations(adaptation: FoodAdaptationResult) -> list[RestaurantRecommendation]:
+def _apply_semantic_candidates_to_adaptation(
+    adaptation: FoodAdaptationResult,
+    semantic_candidates: Sequence[SemanticShopCandidate],
+    *,
+    intent: UserIntentConstraint,
+) -> FoodAdaptationResult:
+    """Replace noisy regex candidate flags with LLM-verified, intent-aligned shop candidates."""
+    pos_cands = [
+        c
+        for c in semantic_candidates
+        if c.polarity in {"recommend", "mixed"} and c.evidence_quotes
+    ]
+    avoid_cands = [
+        c
+        for c in semantic_candidates
+        if c.polarity == "avoid" or (c.negative_quotes and not c.evidence_quotes)
+    ]
+
+    pos_by_skel = {
+        homophone_skeleton(extract_brand_kernel(c.core_brand) or _clean_shop_name_for_match(c.core_brand)): c
+        for c in pos_cands
+    }
+    avoid_skels = {
+        homophone_skeleton(extract_brand_kernel(c.core_brand) or _clean_shop_name_for_match(c.core_brand))
+        for c in avoid_cands
+    }
+
+    updated_entities: list[dict[str, Any]] = []
+    matched_pos_skels: set[str] = set()
+
+    for raw_ent in adaptation.entities:
+        if not isinstance(raw_ent, Mapping):
+            continue
+        ent = dict(raw_ent)
+        if ent.get("entity_type") != FoodEntityType.SHOP.value:
+            updated_entities.append(ent)
+            continue
+        ename = str(ent.get("name") or "").strip()
+        eskel = homophone_skeleton(extract_brand_kernel(ename) or _clean_shop_name_for_match(ename))
+        if eskel in avoid_skels:
+            ent["candidate"] = False
+            ent["rejected"] = True
+            ent["status"] = "rejected"
+            updated_entities.append(ent)
+            continue
+        if eskel in pos_by_skel:
+            sc = pos_by_skel[eskel]
+            matched_pos_skels.add(eskel)
+            ent["name"] = sc.core_brand
+            ent["candidate"] = True
+            ent["rejected"] = False
+            ent["status"] = "enriched" if ent.get("status") == "enriched" else "candidate"
+            ent["source"] = "model_critic"
+            ent["aliases"] = list(sc.aliases)
+            ent["district_hints"] = list(sc.district_hints)
+            ent["landmark_hints"] = list(sc.landmark_hints)
+            ent["inferred_category"] = sc.inferred_category
+            ent["resolved_district"] = sc.resolved_district
+            ent["is_cross_district"] = sc.is_cross_district
+            ent["cross_district_label"] = sc.cross_district_label
+            ent["dishes"] = list(dict.fromkeys([*_string_values(ent.get("dishes")), *sc.recommended_dishes]))
+            ent["raw_comment_refs"] = list(
+                dict.fromkeys([*_string_values(ent.get("raw_comment_refs")), *sc.evidence_comment_refs])
+            )
+            ent["evidence_refs"] = list(
+                dict.fromkeys([*_string_values(ent.get("evidence_refs")), *sc.evidence_comment_refs])
+            )
+            updated_entities.append(ent)
+            continue
+        # Demote regex-only candidates that were NOT endorsed by the semantic LLM extractor
+        if ent.get("candidate") and pos_cands:
+            ent["candidate"] = False
+            ent["rejected"] = True
+            ent["status"] = "rejected"
+        updated_entities.append(ent)
+
+    for skel, sc in pos_by_skel.items():
+        if skel in matched_pos_skels:
+            continue
+        eid = f"{FoodEntityType.SHOP.value}:{''.join(sc.core_brand.casefold().split())}"
+        updated_entities.append(
+            {
+                "entity_id": eid,
+                "entity_type": FoodEntityType.SHOP.value,
+                "name": sc.core_brand,
+                "normalized_name": _clean_shop_name_for_match(sc.core_brand),
+                "status": "candidate",
+                "candidate": True,
+                "rejected": False,
+                "source": "model_critic",
+                "aliases": list(sc.aliases),
+                "district_hints": list(sc.district_hints),
+                "landmark_hints": list(sc.landmark_hints),
+                "inferred_category": sc.inferred_category,
+                "resolved_district": sc.resolved_district,
+                "is_cross_district": sc.is_cross_district,
+                "cross_district_label": sc.cross_district_label,
+                "dishes": list(sc.recommended_dishes),
+                "raw_comment_refs": list(sc.evidence_comment_refs),
+                "evidence_refs": list(sc.evidence_comment_refs),
+            }
+        )
+
+    existing_claim_ids = {c.claim_id for c in adaptation.claims}
+    extra_claims: list[InsightClaim] = []
+    for sc in pos_cands:
+        refs = tuple(sc.evidence_comment_refs) or ("xhs:semantic",)
+        for idx_q, q_txt in enumerate(sc.evidence_quotes[:3]):
+            cid = f"semantic:{_clean_shop_name_for_match(sc.core_brand)}:{idx_q}"
+            if cid in existing_claim_ids:
+                continue
+            existing_claim_ids.add(cid)
+            extra_claims.append(
+                InsightClaim(
+                    claim_id=cid,
+                    text=q_txt,
+                    evidence_refs=refs,
+                    attributes={
+                        "claim_type": "recommendation",
+                        "source": "llm_semantic",
+                        "mentioned_shops": [sc.core_brand, *sc.aliases],
+                        "mentioned_dishes": list(sc.recommended_dishes),
+                        "sentiment": "positive",
+                    },
+                )
+            )
+
+    extra_controversies: list[dict[str, Any]] = list(adaptation.controversies)
+    seen_cont_entities = {str(c.get("entity") or "") for c in extra_controversies if isinstance(c, Mapping)}
+    for ac in [*avoid_cands, *(c for c in pos_cands if c.negative_quotes)]:
+        if ac.core_brand in seen_cont_entities or not ac.negative_quotes:
+            continue
+        seen_cont_entities.add(ac.core_brand)
+        eid = f"{FoodEntityType.SHOP.value}:{''.join(ac.core_brand.casefold().split())}"
+        extra_controversies.append(
+            {
+                "controversy_id": f"avoid:{_clean_shop_name_for_match(ac.core_brand)}",
+                "entity_id": eid,
+                "entity": ac.core_brand,
+                "topic": f"{ac.core_brand} 口碑避雷反馈",
+                "kind": "negative_feedback",
+                "status": "unresolved",
+                "description": ac.negative_quotes[0][:140],
+                "evidence_refs": list(ac.evidence_comment_refs),
+            }
+        )
+
+    del intent
+    return replace(
+        adaptation,
+        entities=tuple(updated_entities),
+        claims=(*adaptation.claims, *extra_claims),
+        controversies=tuple(extra_controversies),
+    )
+
+
+def _apply_pinned_dianping_decisions(
+    adaptation: FoodAdaptationResult,
+    pinned_decisions: Mapping[str, Mapping[str, Any]],
+) -> FoodAdaptationResult:
+    if not pinned_decisions:
+        return adaptation
+    updated: list[dict[str, Any]] = []
+    for raw_ent in adaptation.entities:
+        if not isinstance(raw_ent, Mapping):
+            continue
+        ent = dict(raw_ent)
+        eid = str(ent.get("entity_id") or "")
+        dec = pinned_decisions.get(eid)
+        if dec is not None:
+            for k, v in dec.items():
+                if v is not None:
+                    ent[k] = v
+        updated.append(ent)
+    return replace(adaptation, entities=tuple(updated))
+
+
+def _clean_shop_name_for_match(name: str) -> str:
+    name = re.sub(r'[\(（][^\)）]+[\)）]', '', name)
+    return re.sub(r'[\s·\-_/、]+', '', name).lower()
+
+
+def _match_dianping_profile_or_entity(
+    name: str,
+    entity_id: str,
+    profiles: Mapping[str, Mapping[str, Any]],
+    entities: Sequence[Mapping[str, Any]],
+    *,
+    provider_id: str | None = None,
+    aliases: Sequence[str] = (),
+    dp_unmatched: bool = False,
+) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None]:
+    """Find matching Dianping profile or search entity by pinned provider_id, brand kernel, or homophone match."""
+    if dp_unmatched:
+        return None, None
+
+    pid_str = str(provider_id or "").strip()
+    if pid_str:
+        for p in profiles.values():
+            p_pid = str(p.get("provider_id") or p.get("shop_id") or "").strip()
+            if p_pid == pid_str:
+                return p, None
+        for e in entities:
+            if e.get("entity_type") != FoodEntityType.SHOP.value:
+                continue
+            fields = e.get("structured_fields")
+            if not isinstance(fields, Mapping) or not fields:
+                continue
+            e_pid = str(e.get("provider_id") or fields.get("shop_id") or fields.get("provider_id") or "").strip()
+            if e_pid == pid_str:
+                return None, e
+
+    if entity_id in profiles:
+        return profiles[entity_id], None
+    for p in profiles.values():
+        if p.get("name") == name or p.get("entity_id") == entity_id:
+            return p, None
+
+    for e in entities:
+        if e.get("entity_id") == entity_id and e.get("structured_fields"):
+            return None, e
+
+    clean_target = _clean_shop_name_for_match(name)
+    if not clean_target or len(clean_target) < 2:
+        return None, None
+
+    best_profile = None
+    best_p_score = 0.0
+    for p in profiles.values():
+        p_name = str(p.get("name") or "")
+        sim = brand_similarity(name, p_name, aliases)
+        if sim >= 0.84 and sim > best_p_score:
+            best_p_score = sim
+            best_profile = p
+    if best_profile is not None:
+        return best_profile, None
+
+    best_entity = None
+    best_e_score = 0.0
+    for e in entities:
+        if e.get("entity_type") != FoodEntityType.SHOP.value:
+            continue
+        fields = e.get("structured_fields")
+        if not isinstance(fields, Mapping) or not fields:
+            continue
+        e_name = str(e.get("name") or fields.get("name") or "")
+        sim = brand_similarity(name, e_name, aliases)
+        if sim >= 0.84 and sim > best_e_score:
+            best_e_score = sim
+            best_entity = e
+
+    return None, best_entity
+
+
+_BRACKET_EMOJI_RE = re.compile(r"\[[A-Za-z0-9\u4e00-\u9fff]{1,8}\]")
+_DISH_HEADER_LINE_RE = re.compile(
+    r"^[\u4e00-\u9fff]{2,11}(?:肉|牛|猪|羊|鸡|鸭|鱼|虾|蟹|排|膜|面|粉|饭|粥|汤|饼|饺|包|锅|豆腐|蛋|菜|串|翅|爪|肚|肠|蛙|鹅|煲|糕|卷|桑格|大酱|肥牛|刺身|寿司|生煎|小笼|馄饨)$"
+)
+
+
+def _clean_diner_review_text(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    cleaned = _BRACKET_EMOJI_RE.sub("", raw)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    return "\n".join(lines).strip()
+
+
+def _extract_dish_snippet(content: str, aliases: Sequence[str]) -> str:
+    """Extract the most relevant sentence or paragraph mentioning a dish from a diner review."""
+    if not content:
+        return ""
+    paragraphs = [p.strip() for p in re.split(r"\n+", content) if p.strip()]
+    for idx, para in enumerate(paragraphs):
+        for alias in aliases:
+            if alias and alias in para:
+                if para in aliases and idx + 1 < len(paragraphs):
+                    combined = f"{para}：{paragraphs[idx + 1]}"
+                    return combined[:130] + ("…" if len(combined) > 130 else "")
+                sentences = [s.strip() for s in re.split(r"[。！？!?；;]", para) if s.strip()]
+                for s_idx, sent in enumerate(sentences):
+                    if alias in sent:
+                        chunk = sent
+                        if len(chunk) < 28 and s_idx + 1 < len(sentences):
+                            chunk = f"{chunk}，{sentences[s_idx + 1]}"
+                        return chunk[:130] + ("…" if len(chunk) > 130 else "")
+                return para[:130] + ("…" if len(para) > 130 else "")
+    return content[:110] + ("…" if len(content) > 110 else "")
+
+
+def _build_shop_media_and_dish_evidence(
+    *,
+    raw_shop_name: str,
+    resolved_name: str,
+    entity_id: str,
+    provider_id: Any,
+    base_dishes: Sequence[str],
+    matched_profile: Mapping[str, Any] | None,
+    fields: Mapping[str, Any],
+    claims_texts: Sequence[str],
+    adaptation: FoodAdaptationResult,
+) -> dict[str, Any]:
+    """Cross-link Dianping & XHS photos, signature dishes, and matching diner reviews."""
+    mp = matched_profile or {}
+    shop_id_str = str(provider_id or "").strip()
+    core_brand = re.sub(r"[\(（][^\)）]*[\)）]", "", str(resolved_name or raw_shop_name)).strip()
+    shop_match_tokens = [
+        tok
+        for tok in dict.fromkeys([str(raw_shop_name).strip(), str(resolved_name).strip(), core_brand])
+        if len(tok) >= 2
+    ]
+
+    # 1. Gather Dianping review items from profile and any raw reviews.search envelope for this shop
+    dp_review_rows: list[Mapping[str, Any]] = []
+    seen_dp_rev_ids: set[str] = set()
+
+    def _add_dp_review_rows(rows: Any) -> None:
+        if not isinstance(rows, (list, tuple)):
+            return
+        for r in rows:
+            if not isinstance(r, Mapping):
+                continue
+            rid = str(r.get("review_id") or r.get("id") or "")
+            sig = rid or str(r.get("content") or "")[:60]
+            if not sig or sig in seen_dp_rev_ids:
+                continue
+            seen_dp_rev_ids.add(sig)
+            dp_review_rows.append(r)
+
+    _add_dp_review_rows(mp.get("review_items"))
+    sp_raw = mp.get("source_payload")
+    if isinstance(sp_raw, Mapping):
+        _add_dp_review_rows(sp_raw.get("review_items"))
+        _add_dp_review_rows(sp_raw.get("items"))
+
+    if shop_id_str:
+        for env in adaptation.observations:
+            if env.operation.casefold() != "reviews.search":
+                continue
+            env_sid = str(
+                env.metadata.get("shop_id")
+                or env.metadata.get("provider_id")
+                or (env.data.get("shop", {}).get("shop_id") if isinstance(env.data, Mapping) and isinstance(env.data.get("shop"), Mapping) else "")
+                or ""
+            ).strip()
+            if env_sid == shop_id_str:
+                _add_dp_review_rows(env.items)
+
+    # 2. Build unified matched_reviews across Dianping + Xiaohongshu
+    matched_reviews: list[dict[str, Any]] = []
+    score_sums: dict[str, float] = {}
+    score_counts: dict[str, int] = {}
+    inferred_header_dishes: list[str] = []
+
+    for idx, rev in enumerate(dp_review_rows):
+        content = _clean_diner_review_text(rev.get("content") or rev.get("text") or "")
+        rev_imgs = FoodAdaptivePack.clean_media_urls(rev.get("images"))
+        if not content and not rev_imgs:
+            continue
+        user_obj = rev.get("user") if isinstance(rev.get("user"), Mapping) else {}
+        author = str(user_obj.get("name") or user_obj.get("nickName") or rev.get("author") or "点评食客")
+        rev_dishes = [
+            d.strip()
+            for d in FoodAdaptivePack.string_values(rev.get("recommended_dishes"))
+            if 1 < len(d.strip()) <= 18
+        ]
+        # Detect standalone dish header lines inside multi-paragraph Dianping reviews
+        lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
+        for l_idx, ln in enumerate(lines[:-1]):
+            if _DISH_HEADER_LINE_RE.match(ln) and len(lines[l_idx + 1]) >= 12:
+                if ln not in inferred_header_dishes:
+                    inferred_header_dishes.append(ln)
+                if ln not in rev_dishes:
+                    rev_dishes.append(ln)
+        if not rev_dishes and content:
+            for td in FoodAdaptivePack.extract_dishes_from_text(content):
+                if td not in rev_dishes:
+                    rev_dishes.append(td)
+
+        sb = rev.get("score_breakdown") if isinstance(rev.get("score_breakdown"), Mapping) else {}
+        clean_sb: dict[str, float] = {}
+        for sk, sv in sb.items():
+            if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                clean_sb[str(sk)] = float(sv)
+                score_sums[str(sk)] = score_sums.get(str(sk), 0.0) + float(sv)
+                score_counts[str(sk)] = score_counts.get(str(sk), 0) + 1
+
+        matched_reviews.append(
+            {
+                "reviewId": str(rev.get("review_id") or f"dp_{idx + 1}"),
+                "source": "dianping",
+                "sourceLabel": "大众点评",
+                "author": author,
+                "rating": float(rev["rating"]) if isinstance(rev.get("rating"), (int, float)) else None,
+                "scoreBreakdown": clean_sb,
+                "consumption": str(rev.get("consumption") or ""),
+                "content": content,
+                "createdAt": str(rev.get("created_at") or ""),
+                "url": str(rev.get("review_url") or ""),
+                "dishes": rev_dishes,
+                "images": rev_imgs[:6],
+            }
+        )
+
+    # Gather XHS diner comments mentioning this shop (including comments under dedicated single-shop notes).
+    # Per source division of labor: XHS only contributes authentic diner comment word-of-mouth;
+    # blogger note marketing copy (desc) and blogger cover images are NEVER used as store facts or gallery media.
+    seen_xhs_texts: set[str] = set()
+    single_shop_note_ids: set[str] = set()
+    nested_note_comments: list[tuple[Mapping[str, Any], str]] = []
+
+    for env in adaptation.observations:
+        if env.source.casefold() in {"xhs", "xiaohongshu", "xhs_pc"} and env.operation.casefold().startswith("notes."):
+            for n_item in env.items:
+                if not isinstance(n_item, Mapping):
+                    continue
+                n_title = str(n_item.get("title") or n_item.get("display_title") or "").strip()
+                n_desc_raw = str(n_item.get("desc") or n_item.get("summary") or "").strip()
+                blob = f"{n_title} {n_desc_raw}".strip()
+                raw_nested_comms = n_item.get("comments")
+                has_nested_comms = isinstance(raw_nested_comms, (list, tuple)) and len(raw_nested_comms) > 0
+                if has_nested_comms:
+                    for nc in raw_nested_comms:
+                        if isinstance(nc, Mapping):
+                            nested_note_comments.append((nc, n_title))
+                if not any(tok in blob for tok in shop_match_tokens):
+                    continue
+                nid = str(n_item.get("note_id") or n_item.get("id") or "").strip()
+                note_shops = FoodAdaptivePack.extract_shops_from_text(n_title) or FoodAdaptivePack.extract_shops_from_text(blob)
+                if len(note_shops) == 1 and nid and has_nested_comms:
+                    single_shop_note_ids.add(nid)
+
+    combined_xhs_comments: list[tuple[Mapping[str, Any], str]] = [
+        *((c, str(c.get("note_title") or "")) for c in adaptation.comments if isinstance(c, Mapping)),
+        *nested_note_comments,
+    ]
+
+    for idx, (comm, fallback_note_title) in enumerate(combined_xhs_comments):
+        raw_txt = str(comm.get("content") or comm.get("text") or comm.get("comment") or "")
+        clean_txt = _clean_diner_review_text(raw_txt)
+        if not clean_txt or clean_txt in seen_xhs_texts:
+            continue
+        comm_nid = str(comm.get("note_id") or comm.get("noteId") or "").strip()
+        explicit_shops = FoodAdaptivePack.string_values(comm.get("mentioned_shops"))
+        matches_shop = (
+            any(tok in explicit_shops or tok in clean_txt for tok in shop_match_tokens)
+            or (bool(comm_nid) and comm_nid in single_shop_note_ids and len(clean_txt) >= 6)
+        )
+        if not matches_shop:
+            continue
+        seen_xhs_texts.add(clean_txt)
+        author_raw = comm.get("author") or comm.get("user_info") or comm.get("user") or {}
+        if isinstance(author_raw, Mapping):
+            author_name = str(
+                author_raw.get("nickname")
+                or author_raw.get("name")
+                or author_raw.get("user_name")
+                or "小红书食客"
+            )
+        else:
+            author_name = str(author_raw or "小红书食客")
+        c_dishes = list(FoodAdaptivePack.string_values(comm.get("mentioned_dishes")))
+        if not c_dishes:
+            c_dishes = list(FoodAdaptivePack.extract_dishes_from_text(clean_txt))
+        matched_reviews.append(
+            {
+                "reviewId": str(comm.get("comment_id") or comm.get("id") or f"xhs_{idx + 1}"),
+                "source": "xhs",
+                "sourceLabel": "小红书评论",
+                "author": author_name,
+                "likes": _int_value(comm.get("likes"), comm.get("like_count")) or 0,
+                "content": clean_txt,
+                "createdAt": str(comm.get("create_time") or comm.get("created_at") or ""),
+                "noteTitle": str(comm.get("note_title") or fallback_note_title or ""),
+                "dishes": c_dishes,
+                "images": [],
+            }
+        )
+
+    # Fallback to claims_texts if XHS comments were pre-projected into claims only
+    for idx, c_txt in enumerate(claims_texts):
+        clean_txt = _clean_diner_review_text(c_txt)
+        if clean_txt and clean_txt not in seen_xhs_texts:
+            seen_xhs_texts.add(clean_txt)
+            matched_reviews.append(
+                {
+                    "reviewId": f"claim_{idx + 1}",
+                    "source": "xhs",
+                    "sourceLabel": "小红书",
+                    "author": "探店食客",
+                    "likes": 0,
+                    "content": clean_txt,
+                    "createdAt": "",
+                    "dishes": list(FoodAdaptivePack.extract_dishes_from_text(clean_txt)),
+                    "images": [],
+                }
+            )
+
+    # 3. Canonicalize candidate dishes and cross-link every dish with matching reviews + real food photos
+    raw_dish_pool: list[str] = []
+    for d in (*base_dishes, *(d for r in matched_reviews for d in r.get("dishes", [])), *inferred_header_dishes):
+        ds = str(d or "").strip()
+        if 1 < len(ds) <= 18 and ds not in raw_dish_pool:
+            raw_dish_pool.append(ds)
+
+    canonical_dishes: list[str] = []
+    dish_aliases: dict[str, list[str]] = {}
+    brand_prefix = core_brand[:4] if len(core_brand) >= 2 else ""
+
+    for d in raw_dish_pool:
+        merged_into: str | None = None
+        for existing in canonical_dishes:
+            if d == existing:
+                merged_into = existing
+                break
+            if len(d) >= 2 and len(existing) >= 2 and (d in existing or existing in d):
+                # Keep the concise canonical name unless existing is overly generic (<=2 chars)
+                merged_into = existing
+                break
+        if merged_into:
+            if d not in dish_aliases[merged_into]:
+                dish_aliases[merged_into].append(d)
+        else:
+            canonical_dishes.append(d)
+            aliases = [d]
+            brand_candidates = [
+                b
+                for b in dict.fromkeys(
+                    [
+                        str(raw_shop_name).strip(),
+                        core_brand,
+                        core_brand[:4] if len(core_brand) >= 4 else "",
+                        core_brand[:3] if len(core_brand) >= 3 else "",
+                        core_brand[:2] if len(core_brand) >= 2 else "",
+                    ]
+                )
+                if len(b) >= 2
+            ]
+            for bp in brand_candidates:
+                if d.startswith(bp) and len(d) - len(bp) >= 2:
+                    stripped = d[len(bp) :].strip()
+                    if stripped not in aliases:
+                        aliases.append(stripped)
+            for cur_alias in list(aliases):
+                for prefix in ("每日现熬", "招牌", "秘制", "特色", "现拌", "农家", "手工", "传统"):
+                    if cur_alias.startswith(prefix) and len(cur_alias) - len(prefix) >= 2:
+                        sub = cur_alias[len(prefix) :].strip()
+                        if sub not in aliases:
+                            aliases.append(sub)
+            dish_aliases[d] = aliases
+
+    used_dish_photos: set[str] = set()
+    dish_details: list[dict[str, Any]] = []
+    must_try_items: list[MustTryItem] = []
+
+    for dish_name in canonical_dishes[:8]:
+        aliases = dish_aliases.get(dish_name, [dish_name])
+        linked_for_dish: list[dict[str, Any]] = []
+        candidate_photos: list[str] = []
+
+        for rev in matched_reviews:
+            rev_d_list: list[str] = list(rev.get("dishes") or [])
+            rev_content = str(rev.get("content") or "")
+            explicit_hit = any(a in rev_d_list or any(a in rd for rd in rev_d_list) for a in aliases)
+            text_hit = any(len(a) >= 2 and a in rev_content for a in aliases)
+            if not (explicit_hit or text_hit):
+                continue
+            if dish_name not in rev_d_list:
+                rev_d_list.append(dish_name)
+                rev["dishes"] = rev_d_list
+            snippet = _extract_dish_snippet(rev_content, aliases)
+            rev_imgs = list(rev.get("images") or [])
+            if rev_imgs:
+                if explicit_hit and len(rev_d_list) == 1:
+                    candidate_photos = [*rev_imgs, *candidate_photos]
+                else:
+                    candidate_photos.extend(rev_imgs)
+            linked_for_dish.append(
+                {
+                    "reviewId": rev["reviewId"],
+                    "source": rev["source"],
+                    "sourceLabel": rev["sourceLabel"],
+                    "author": rev["author"],
+                    "rating": rev.get("rating"),
+                    "likes": rev.get("likes"),
+                    "snippet": snippet,
+                    "content": rev_content,
+                    "images": rev_imgs[:3],
+                    "createdAt": rev.get("createdAt") or "",
+                }
+            )
+
+        chosen_photo = ""
+        for p_url in candidate_photos:
+            p_key = FoodAdaptivePack.media_url_dedup_key(p_url)
+            if p_key not in used_dish_photos:
+                chosen_photo = p_url
+                used_dish_photos.add(p_key)
+                break
+        if not chosen_photo and candidate_photos:
+            chosen_photo = candidate_photos[0]
+
+        has_dp_source = bool(provider_id or dp_review_rows)
+        summary_quote = (
+            linked_for_dish[0]["snippet"]
+            if linked_for_dish and linked_for_dish[0].get("snippet")
+            else (
+                "大众点评食客高频推荐招牌菜"
+                if (dish_name in base_dishes and has_dp_source)
+                else "小红书食客评论提及菜品"
+            )
+        )
+        dish_details.append(
+            {
+                "name": dish_name,
+                "imageUrl": chosen_photo or None,
+                "mentionCount": len(linked_for_dish),
+                "summaryQuote": summary_quote,
+                "sources": sorted({item["source"] for item in linked_for_dish}),
+                "matchedReviews": linked_for_dish[:5],
+            }
+        )
+        must_try_items.append(
+            MustTryItem(
+                name=dish_name,
+                reason=summary_quote,
+                img=chosen_photo,
+            )
+        )
+
+    # Sort dish_details so dishes with real photos & matched reviews appear first while keeping signature dishes prominent
+    dish_details.sort(
+        key=lambda item: (
+            1 if item.get("matchedReviews") else 0,
+            1 if item.get("imageUrl") else 0,
+            int(item.get("mentionCount") or 0),
+        ),
+        reverse=True,
+    )
+
+    # 4. Build deduplicated photo_gallery + flat images list
+    photo_gallery: list[dict[str, Any]] = []
+    seen_gallery_urls: set[str] = set()
+
+    def _push_gallery(url: str, *, source: str, label: str, author: str = "", dish_name: str = "") -> None:
+        dedup_k = FoodAdaptivePack.media_url_dedup_key(url) if isinstance(url, str) else ""
+        if not FoodAdaptivePack.is_valid_shop_media_url(url) or dedup_k in seen_gallery_urls:
+            return
+        seen_gallery_urls.add(dedup_k)
+        photo_gallery.append(
+            {
+                "url": url,
+                "source": source,
+                "sourceLabel": "大众点评" if source == "dianping" else "小红书",
+                "caption": label,
+                "author": author,
+                "dishName": dish_name or None,
+            }
+        )
+
+    cover_candidates = FoodAdaptivePack.clean_media_urls(
+        mp.get("image_url"),
+        fields.get("image_url"),
+        mp.get("images"),
+        mp.get("photos"),
+        fields.get("images"),
+        fields.get("photos"),
+    )
+    for idx, c_url in enumerate(cover_candidates[:8]):
+        _push_gallery(
+            c_url,
+            source="dianping",
+            label="门店封面实拍" if idx == 0 else "门店环境与菜品实拍",
+        )
+
+    for rev in matched_reviews:
+        if rev.get("source") != "dianping":
+            continue
+        r_dishes = rev.get("dishes") or []
+        first_dish = str(r_dishes[0]) if r_dishes else ""
+        for r_img in rev.get("images") or []:
+            _push_gallery(
+                r_img,
+                source="dianping",
+                label=first_dish or _truncate(str(rev.get("content") or "大众点评食客实拍"), 28),
+                author=str(rev.get("author") or ""),
+                dish_name=first_dish,
+            )
+            if len(photo_gallery) >= 24:
+                break
+
+    all_images = [g["url"] for g in photo_gallery]
+    existing_sb = mp.get("score_breakdown") if isinstance(mp.get("score_breakdown"), Mapping) else {}
+    computed_sb = (
+        dict(existing_sb)
+        if existing_sb
+        else {
+            k: round(score_sums[k] / score_counts[k], 1)
+            for k in score_sums
+            if score_counts.get(k)
+        }
+    )
+
+    return {
+        "cover_image": all_images[0] if all_images else None,
+        "images": all_images,
+        "photo_gallery": photo_gallery,
+        "canonical_dishes": [d["name"] for d in dish_details] or list(canonical_dishes),
+        "dish_details": dish_details,
+        "must_try": must_try_items,
+        "matched_reviews": matched_reviews[:20],
+        "score_breakdown": computed_sb,
+    }
+
+
+def _merge_non_empty_profile(base: dict[str, Any], incoming: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not incoming:
+        return base
+    merged = dict(base)
+    for k, v in incoming.items():
+        if v in (None, "", [], {}, ()):
+            continue
+        if k in {"images", "recommended_dishes", "dishRecommendations", "tags"} and isinstance(merged.get(k), list) and isinstance(v, (list, tuple)):
+            combined = list(merged[k])
+            for item in v:
+                if item not in combined:
+                    combined.append(item)
+            merged[k] = combined
+        else:
+            merged[k] = v
+    return merged
+
+
+_DIANPING_NUMERIC_CITY_MAP: dict[str, str] = {
+    "1": "上海",
+    "2": "北京",
+    "3": "杭州",
+    "4": "广州",
+    "5": "南京",
+    "6": "苏州",
+    "7": "深圳",
+    "8": "成都",
+    "9": "重庆",
+    "10": "天津",
+    "11": "宁波",
+    "12": "扬州",
+    "13": "无锡",
+    "14": "福州",
+    "15": "厦门",
+    "16": "武汉",
+    "17": "西安",
+    "18": "长沙",
+    "21": "青岛",
+    "101": "温州",
+    "102": "嘉兴",
+    "103": "湖州",
+    "104": "绍兴",
+    "105": "金华",
+    "108": "台州",
+    "344": "长沙",
+    "345": "三亚",
+    "419": "连云港",
+    "873": "湖州",
+}
+
+_CRITIC_NON_SHOP_SENTENCE_RE = re.compile(
+    r"(?:误抽|不是面馆|不是门店|不是餐厅|不是店铺|非门店|非餐厅|并非门店|并非店铺|指路|路名|道路名|宾馆|酒店)"
+)
+_QUOTED_PHRASE_RE = re.compile(r"[“\"「『‘']([^”\"」』’'\n]{2,24})[”\"」』’']")
+
+
+def _clean_target_city_value(raw_city: Any) -> str | None:
+    text = str(raw_city or "").strip()
+    if not text:
+        return None
+    if text in _DIANPING_NUMERIC_CITY_MAP:
+        return _DIANPING_NUMERIC_CITY_MAP[text]
+    if text.isdigit():
+        return None
+    if text.endswith("市") and len(text) > 2:
+        text = text[:-1]
+    return text or None
+
+
+def _recommendation_from_corpus_dict(rdict: Mapping[str, Any]) -> RestaurantRecommendation:
+    raw_must = rdict.get("mustTry") or rdict.get("must_try") or ()
+    must_items: list[MustTryItem] = []
+    if isinstance(raw_must, Sequence) and not isinstance(raw_must, (str, bytes)):
+        for m in raw_must:
+            if isinstance(m, Mapping) and m.get("name"):
+                must_items.append(
+                    MustTryItem(
+                        name=str(m["name"]),
+                        reason=str(m.get("reason") or ""),
+                        img=str(m.get("img") or ""),
+                    )
+                )
+            elif isinstance(m, str) and m.strip():
+                must_items.append(MustTryItem(name=m.strip()))
+    sp = rdict.get("shopProfile") or rdict.get("shop_profile")
+    raw_rating = rdict.get("rating")
+    valid_rating: float | None = None
+    try:
+        if raw_rating is not None and float(raw_rating) > 1.0:
+            valid_rating = float(raw_rating)
+    except (TypeError, ValueError):
+        valid_rating = None
+    return RestaurantRecommendation(
+        name=str(rdict.get("name") or rdict.get("title") or ""),
+        location=str(rdict.get("location") or rdict.get("address") or "") or None,
+        features=[str(x) for x in (rdict.get("features") or ()) if str(x or "").strip()],
+        source_notes=[str(x) for x in (rdict.get("source_notes") or ()) if str(x or "").strip()],
+        confidence=float(rdict.get("confidence") or 0.8),
+        rating=valid_rating,
+        average_price=rdict.get("averagePrice") or rdict.get("cost_per_person") or rdict.get("price"),
+        shop_profile=dict(sp) if isinstance(sp, Mapping) else None,
+        pros=[str(x) for x in (rdict.get("pros") or ()) if str(x or "").strip()],
+        cons=[str(x) for x in (rdict.get("cons") or rdict.get("warnings") or ()) if str(x or "").strip()],
+        must_try=must_items,
+        tags=[str(x) for x in (rdict.get("tags") or ()) if str(x or "").strip()],
+        evidence_refs=[str(x) for x in (rdict.get("evidenceRefs") or rdict.get("evidence_refs") or ()) if str(x or "").strip()],
+        evidence_summary=dict(rdict["evidenceSummary"]) if isinstance(rdict.get("evidenceSummary"), Mapping) else {},
+        city=_clean_target_city_value(rdict.get("city")),
+    )
+
+
+def _critic_rejected_shop_names(state: InvestigationState) -> frozenset[str]:
+    rejected: set[str] = set()
+    latest = _latest_critique(state)
+    texts: list[str] = []
+    for f in getattr(state, "findings", ()) or ():
+        texts.append(_finding_text(f))
+    if latest is not None:
+        texts.append(str(getattr(latest, "reason", "") or ""))
+        for f in getattr(latest, "findings", ()) or ():
+            texts.append(_finding_text(f))
+    if state.termination is not None:
+        texts.append(str(getattr(state.termination, "summary", "") or ""))
+    if state.stop_reason:
+        texts.append(str(state.stop_reason))
+
+    for blob in texts:
+        if not blob:
+            continue
+        for clause in re.split(r"[。；;\n]", blob):
+            if not _CRITIC_NON_SHOP_SENTENCE_RE.search(clause):
+                continue
+            for m in _QUOTED_PHRASE_RE.finditer(clause):
+                cand = m.group(1).strip()
+                if len(cand) >= 2:
+                    rejected.add(cand)
+                    rejected.add(_clean_shop_name_for_match(cand))
+    return frozenset(x for x in rejected if x)
+
+
+def _recommendations(
+    adaptation: FoodAdaptationResult,
+    *,
+    intent: UserIntentConstraint | None = None,
+    rejected_names: frozenset[str] = frozenset(),
+) -> list[RestaurantRecommendation]:
     profiles = {
         str(item.get("entity_id")): item
         for item in adaptation.profiles
@@ -1551,103 +4552,484 @@ def _recommendations(adaptation: FoodAdaptationResult) -> list[RestaurantRecomme
         for name in _string_values(attributes.get("mentioned_shops")):
             entity_id = f"{FoodEntityType.SHOP.value}:{''.join(name.casefold().split())}"
             claims_by_entity.setdefault(entity_id, []).append(claim.text)
+
     output: list[RestaurantRecommendation] = []
-    for entity in adaptation.entities:
-        if entity.get("entity_type") != FoodEntityType.SHOP.value or not entity.get("candidate"):
-            continue
+    seen_clean_names: set[str] = set()
+    seen_brand_stems: set[str] = set()
+    brand_suffix_re = re.compile(
+        r'(?:黑牛烤肉料理店|烤肉料理店|牧场烤肉|炭火烤肉|自助烤肉|泥炉烤肉|烤肉店|烤肉|烧肉|烧烤店|烧烤|火锅店|火锅|料理店|家常菜馆|家常菜|菜馆|私房菜|餐厅|饭店)$'
+    )
+
+    def _brand_stem(clean_s: str) -> str:
+        kernel = extract_brand_kernel(clean_s)
+        if len(kernel) >= 2:
+            return homophone_skeleton(kernel)
+        stem = brand_suffix_re.sub('', clean_s).strip()
+        return stem if len(stem) >= 3 else clean_s
+
+    def _entity_pre_sort_key(ent: Mapping[str, Any]) -> tuple[int, int, int, int, int, int]:
+        eid = str(ent.get("entity_id") or "")
+        nm = FoodAdaptivePack.normalize_extracted_shop_name(str(ent.get("name") or eid))
+        mp_pre, me_pre = _match_dianping_profile_or_entity(
+            nm,
+            eid,
+            profiles,
+            adaptation.entities,
+            provider_id=str(ent.get("provider_id") or "").strip() or None,
+            aliases=tuple(_string_values(ent.get("aliases"))),
+            dp_unmatched=bool(ent.get("dp_unmatched")),
+        )
+        geo_tier_pre = 0 if ent.get("is_cross_district") else (
+            2 if (intent and intent.target_district and ent.get("resolved_district") == intent.target_district) else 1
+        )
+        has_dp_pre = 1 if (mp_pre or me_pre) else 0
+        is_critic_pre = 1 if str(ent.get("source") or "") in {"model_critic", "llm_semantic"} else 0
+        comm_cnt_pre = max(
+            len(_string_values(ent.get("raw_comment_refs"))),
+            len(claims_by_entity.get(eid, ())),
+        )
+        ev_cnt_pre = len(_string_values(ent.get("evidence_refs")))
+        return (geo_tier_pre, has_dp_pre, is_critic_pre, comm_cnt_pre, ev_cnt_pre, len(nm))
+
+    sorted_candidates = sorted(
+        (
+            e
+            for e in adaptation.entities
+            if isinstance(e, Mapping)
+            and e.get("entity_type") == FoodEntityType.SHOP.value
+            and e.get("candidate")
+            and not e.get("rejected")
+            and e.get("status") != "rejected"
+        ),
+        key=_entity_pre_sort_key,
+        reverse=True,
+    )
+
+    scored_candidates: list[tuple[tuple[int, int, int, int, int, float], bool, RestaurantRecommendation]] = []
+
+    for entity in sorted_candidates:
         entity_id = str(entity.get("entity_id") or "")
-        name = str(entity.get("name") or entity_id)
-        profile = profiles.get(entity_id)
-        claims = list(dict.fromkeys(claims_by_entity.get(entity_id, ())))
-        refs = tuple(dict.fromkeys((*_string_values(entity.get("evidence_refs")), *claims_by_entity_refs(adaptation, entity_id))))
-        location = _first_string(
-            (profile or {}).get("address") if profile else None,
-            (profile or {}).get("location") if profile else None,
-            (profile or {}).get("district") if profile else None,
-            (profile or {}).get("city") if profile else None,
+        raw_name = str(entity.get("name") or entity_id)
+        name = FoodAdaptivePack.normalize_extracted_shop_name(raw_name)
+        if not name or name == "unknown" or FoodAdaptivePack.is_invalid_shop_name(name):
+            continue
+
+        clean_name = _clean_shop_name_for_match(name)
+        if rejected_names and (name in rejected_names or clean_name in rejected_names):
+            continue
+        stem_key = _brand_stem(clean_name)
+        if clean_name in seen_clean_names or stem_key in seen_brand_stems:
+            continue
+
+        pinned_pid = str(entity.get("provider_id") or "").strip()
+        ent_aliases = tuple(_string_values(entity.get("aliases")))
+        matched_profile, matched_entity = _match_dianping_profile_or_entity(
+            name,
+            entity_id,
+            profiles,
+            adaptation.entities,
+            provider_id=pinned_pid or None,
+            aliases=ent_aliases,
+            dp_unmatched=bool(entity.get("dp_unmatched")),
+        )
+        fields = (
+            (matched_entity.get("structured_fields") if matched_entity else None)
+            or (
+                entity.get("structured_fields")
+                if not entity.get("dp_unmatched") and isinstance(entity.get("structured_fields"), Mapping)
+                else None
+            )
+            or {}
+        )
+        if not isinstance(fields, Mapping):
+            fields = {}
+
+        category = (matched_profile or {}).get("category") or fields.get("category") or entity.get("inferred_category")
+        if intent is not None and not is_cuisine_compatible(intent, str(category or "")):
+            continue
+
+        seen_clean_names.add(clean_name)
+        seen_brand_stems.add(stem_key)
+
+        rating = (matched_profile or {}).get("rating") or fields.get("rating")
+        price = (
+            (matched_profile or {}).get("average_price")
+            or (matched_profile or {}).get("cost_per_person")
+            or fields.get("average_price")
+            or fields.get("cost_per_person")
+        )
+        review_count = (matched_profile or {}).get("review_count") or fields.get("review_count")
+        region = (
+            (matched_profile or {}).get("region")
+            or (matched_profile or {}).get("business_area")
+            or fields.get("region")
+            or fields.get("business_area")
+        )
+        opening_hours = (
+            (matched_profile or {}).get("opening_hours")
+            or (matched_profile or {}).get("business_hours")
+            or fields.get("opening_hours")
+            or fields.get("business_hours")
+        )
+        phone = (matched_profile or {}).get("phone") or fields.get("phone")
+        shop_url = (matched_profile or {}).get("url") or fields.get("url")
+        promotions = (matched_profile or {}).get("promotions") or fields.get("promotions") or []
+        raw_location = _first_string(
+            (matched_profile or {}).get("address") if matched_profile else None,
+            fields.get("address"),
+            region,
+            (matched_profile or {}).get("location") if matched_profile else None,
             entity.get("address"),
             entity.get("location"),
+            *(entity.get("landmark_hints") or ()),
+            *(entity.get("district_hints") or ()),
             entity.get("district"),
             entity.get("city"),
         )
-        dishes = _string_values(entity.get("dishes"))
-        fallback_profile = (
-            {
-                "name": name,
-                "entity_id": entity_id,
-                "address": location,
-                "recommended_dishes": list(dishes),
-                "tags": list(dishes[:3]),
-                "source": "note_evidence",
-            }
-            if not profile
-            else None
-        )
-        output.append(
-            RestaurantRecommendation(
-                name=name,
-                location=location,
-                features=list(dishes),
-                source_notes=list(refs),
-                confidence=0.5,
-                is_recommended=True,
-                shop_profile=dict(profile) if profile else fallback_profile,
-                pros=claims[:5],
-                evidence_refs=list(refs),
-                evidence_summary={
-                    "claimCount": len(claims),
-                    "controversyCount": sum(
-                        1 for item in adaptation.controversies if str(item.get("entity_id")) == entity_id
-                    ),
-                    "primarySource": "xhs_comments",
-                    "secondarySource": "dianping_profile" if profile else None,
-                },
-                source_gaps=[gap.model_dump(mode="json") for gap in adaptation.gaps],
+        resolved_dist, is_cross_district, cross_district_label = (
+            evaluate_cross_district(
+                intent,
+                raw_location,
+                region,
+                str(entity.get("resolved_district") or ""),
+                *_string_values(entity.get("district_hints")),
+                *_string_values(entity.get("landmark_hints")),
+            )
+            if intent is not None
+            else (
+                str(entity.get("resolved_district") or ""),
+                bool(entity.get("is_cross_district")),
+                str(entity.get("cross_district_label") or ""),
             )
         )
+        location = (
+            f"{cross_district_label}｜{raw_location}"
+            if (is_cross_district and cross_district_label and raw_location and cross_district_label not in raw_location)
+            else (cross_district_label or raw_location)
+        )
+
+        dp_dishes = (
+            _string_values((matched_profile or {}).get("recommended_dishes"))
+            or _string_values(fields.get("recommended_dishes"))
+        )
+        dishes = list(dict.fromkeys((*dp_dishes, *_string_values(entity.get("dishes")))))
+        provider_id = (
+            pinned_pid
+            or (matched_profile or {}).get("provider_id")
+            or fields.get("shop_id")
+        )
+
+        has_dp = bool(matched_profile or fields)
+        resolved_name = (
+            entity.get("dianping_matched_name")
+            or (matched_entity.get("name") if matched_entity else None)
+            or ((matched_profile or {}).get("name"))
+            or name
+        )
+        clean_resolved = _clean_shop_name_for_match(str(resolved_name))
+        if clean_resolved != clean_name and clean_resolved in seen_clean_names:
+            continue
+        seen_clean_names.add(clean_resolved)
+
+        alias_clean_set = {clean_name, clean_resolved, *(_clean_shop_name_for_match(a) for a in ent_aliases if a)}
+        merged_claim_list: list[str] = list(claims_by_entity.get(entity_id, ()))
+        for cand_eid, cand_claims in claims_by_entity.items():
+            if cand_eid == entity_id:
+                continue
+            cand_raw = cand_eid.split(":", 1)[1] if ":" in cand_eid else cand_eid
+            cand_norm = FoodAdaptivePack.normalize_extracted_shop_name(cand_raw)
+            if _clean_shop_name_for_match(cand_norm) in alias_clean_set:
+                merged_claim_list.extend(cand_claims)
+        claims = list(dict.fromkeys(merged_claim_list))
+        rich_bundle = _build_shop_media_and_dish_evidence(
+            raw_shop_name=name,
+            resolved_name=str(resolved_name),
+            entity_id=entity_id,
+            provider_id=provider_id,
+            base_dishes=dishes,
+            matched_profile=matched_profile,
+            fields=fields,
+            claims_texts=claims,
+            adaptation=adaptation,
+        )
+        final_dishes = rich_bundle["canonical_dishes"] or list(dishes)
+        cover_image = rich_bundle["cover_image"]
+
+        profile_tags = [
+            t
+            for t in [
+                cross_district_label if is_cross_district else None,
+                category,
+                region,
+                f"评分 {rating}分" if rating else None,
+                f"人均 ￥{price}" if price else None,
+            ]
+            if t
+        ] or list(final_dishes[:3])
+
+        base_profile: dict[str, Any] = {
+            "name": str(resolved_name),
+            "entity_id": entity_id,
+            "provider_id": provider_id,
+            "url": shop_url,
+            "address": location,
+            "location": location,
+            "region": cross_district_label if is_cross_district else region,
+            "phone": phone,
+            "opening_hours": opening_hours,
+            "rating": rating,
+            "score": rating,
+            "review_count": review_count,
+            "average_price": price,
+            "cost_per_person": price,
+            "category": category,
+            "promotions": list(promotions) if isinstance(promotions, (list, tuple)) else [],
+            "recommended_dishes": final_dishes,
+            "dishRecommendations": final_dishes,
+            "dish_details": rich_bundle["dish_details"],
+            "matched_reviews": rich_bundle["matched_reviews"],
+            "photo_gallery": rich_bundle["photo_gallery"],
+            "score_breakdown": rich_bundle["score_breakdown"],
+            "tags": profile_tags,
+            "image_url": cover_image,
+            "images": rich_bundle["images"],
+            "source": "dianping" if has_dp else "note_evidence",
+            "status": "complete" if (has_dp and (rating or price or rich_bundle["images"])) else "partial",
+        }
+        hydrated_profile = _merge_non_empty_profile(base_profile, matched_profile)
+        hydrated_profile["name"] = str(resolved_name)
+        if location:
+            hydrated_profile["address"] = location
+            hydrated_profile["location"] = location
+        if is_cross_district and cross_district_label:
+            hydrated_profile["region"] = cross_district_label
+            cur_tags = list(hydrated_profile.get("tags") or [])
+            if cross_district_label not in cur_tags:
+                hydrated_profile["tags"] = [cross_district_label, *cur_tags]
+        hydrated_profile["images"] = rich_bundle["images"] or hydrated_profile.get("images") or []
+        hydrated_profile["image_url"] = cover_image or hydrated_profile.get("image_url")
+        hydrated_profile["dish_details"] = rich_bundle["dish_details"]
+        hydrated_profile["matched_reviews"] = rich_bundle["matched_reviews"]
+        hydrated_profile["photo_gallery"] = rich_bundle["photo_gallery"]
+        hydrated_profile["score_breakdown"] = rich_bundle["score_breakdown"]
+
+        refs = tuple(dict.fromkeys((*_string_values(entity.get("evidence_refs")), *claims_by_entity_refs(adaptation, entity_id))))
+
+        pros: list[str] = []
+        for c in claims[:2]:
+            clean_c = _clean_diner_review_text(c)
+            if clean_c and clean_c not in pros:
+                pros.append(clean_c)
+        if rating:
+            pros.append(f"大众点评评分 {rating} 分" + (f"（{review_count}条评价）" if review_count else ""))
+        if price:
+            pros.append(f"人均约 ￥{price}")
+        if final_dishes:
+            pros.append(f"招牌推荐：{'、'.join(list(final_dishes)[:3])}")
+
+        cons_list: list[str] = []
+        if is_cross_district and cross_district_label:
+            cons_list.append(cross_district_label)
+
+        confidence = 0.88 if has_dp else 0.65
+        score_val = float(rating) if rating is not None else (0.8 if has_dp else 0.6)
+        is_critic = str(entity.get("source") or "") in {"model_critic", "llm_semantic"}
+        comment_count = max(len(claims), len(_string_values(entity.get("raw_comment_refs"))))
+        dp_completeness = sum(
+            1
+            for dim in (rating, price, raw_location, cover_image, opening_hours, dp_dishes)
+            if dim
+        )
+        rating_num = float(rating) if isinstance(rating, (int, float)) else 0.0
+        geo_tier = (
+            0
+            if is_cross_district
+            else (
+                2
+                if (intent and intent.target_district and resolved_dist == intent.target_district)
+                else 1
+            )
+        )
+        rec_sort_key = (
+            geo_tier,
+            1 if has_dp else 0,
+            dp_completeness,
+            1 if is_critic else 0,
+            comment_count,
+            rating_num,
+        )
+        is_strong = bool(has_dp or is_critic or comment_count >= 2)
+
+        scored_candidates.append(
+            (
+                rec_sort_key,
+                is_strong,
+                RestaurantRecommendation(
+                    name=str(resolved_name),
+                    location=location,
+                    features=list(final_dishes),
+                    source_notes=list(refs),
+                    confidence=confidence,
+                    score=score_val,
+                    rating=float(rating) if rating is not None else None,
+                    average_price=price,
+                    is_recommended=True,
+                    shop_profile=hydrated_profile,
+                    pros=pros,
+                    cons=cons_list,
+                    must_try=rich_bundle["must_try"],
+                    evidence_refs=list(refs),
+                    evidence_summary={
+                        "claimCount": len(claims),
+                        "controversyCount": sum(
+                            1 for item in adaptation.controversies if str(item.get("entity_id")) == entity_id
+                        ),
+                        "primarySource": "xhs_comments",
+                        "secondarySource": "dianping" if has_dp else None,
+                        "resolvedDistrict": resolved_dist or None,
+                        "crossDistrictLabel": cross_district_label or None,
+                    },
+                    source_gaps=[gap.model_dump(mode="json") for gap in adaptation.gaps],
+                ),
+            )
+        )
+
+    scored_candidates.sort(key=lambda item: item[0], reverse=True)
+    strong_recs = [item[2] for item in scored_candidates if item[1]]
+    if len(strong_recs) >= 4:
+        output.extend(strong_recs[:10])
+    else:
+        output.extend(item[2] for item in scored_candidates[:8])
+
+    # Fallback to Dianping secondary search entities ONLY when XHS comments yielded zero candidate shops
     if not output:
-        # Fallback to discovered shop entities from secondary search (e.g. Dianping)
         for entity in adaptation.entities:
+            if len(output) >= 8:
+                break
             if entity.get("entity_type") != FoodEntityType.SHOP.value:
+                continue
+            if entity.get("rejected") or entity.get("status") == "rejected":
                 continue
             entity_id = str(entity.get("entity_id") or "")
             name = str(entity.get("name") or entity_id)
-            if not name or name == "unknown":
+            if not name or name == "unknown" or FoodAdaptivePack.is_invalid_shop_name(name):
                 continue
+            clean_name = _clean_shop_name_for_match(name)
+            if clean_name in seen_clean_names:
+                continue
+            seen_clean_names.add(clean_name)
+
             profile = profiles.get(entity_id)
             fields = entity.get("structured_fields") or {}
             if not isinstance(fields, Mapping):
                 fields = {}
+
+            rating = (profile or {}).get("rating") or fields.get("rating")
+            price = (
+                (profile or {}).get("average_price")
+                or (profile or {}).get("cost_per_person")
+                or fields.get("average_price")
+                or fields.get("cost_per_person")
+            )
+            review_count = (profile or {}).get("review_count") or fields.get("review_count")
+            region = (profile or {}).get("region") or fields.get("region")
+            opening_hours = (
+                (profile or {}).get("opening_hours")
+                or (profile or {}).get("business_hours")
+                or fields.get("opening_hours")
+                or fields.get("business_hours")
+            )
+            phone = (profile or {}).get("phone") or fields.get("phone")
+            shop_url = (profile or {}).get("url") or fields.get("url")
+            promotions = (profile or {}).get("promotions") or fields.get("promotions") or []
             location = _first_string(
                 (profile or {}).get("address") if profile else None,
                 fields.get("address"),
-                fields.get("region"),
+                region,
                 (profile or {}).get("location") if profile else None,
             )
             dishes = _string_values(entity.get("dishes")) or _string_values(fields.get("recommended_dishes"))
-            rating = fields.get("rating")
-            price = fields.get("average_price")
-            pros: list[str] = []
+            category = fields.get("category") or (profile or {}).get("category")
+            provider_id = fields.get("shop_id") or entity.get("provider_id") or (profile or {}).get("provider_id")
+
+            rich_bundle = _build_shop_media_and_dish_evidence(
+                raw_shop_name=name,
+                resolved_name=name,
+                entity_id=entity_id,
+                provider_id=provider_id,
+                base_dishes=dishes,
+                matched_profile=profile,
+                fields=fields,
+                claims_texts=(),
+                adaptation=adaptation,
+            )
+            final_dishes = rich_bundle["canonical_dishes"] or list(dishes)
+            cover_image = rich_bundle["cover_image"]
+
+            pros = []
             if rating:
-                pros.append(f"大众点评评分 {rating} 分")
+                pros.append(f"大众点评评分 {rating} 分" + (f"（{review_count}条评价）" if review_count else ""))
             if price:
-                pros.append(f"人均约 {price} 元")
-            if dishes:
-                pros.append(f"推荐菜：{'、'.join(list(dishes)[:3])}")
-            category = fields.get("category")
+                pros.append(f"人均约 ￥{price}")
+            if final_dishes:
+                pros.append(f"招牌推荐：{'、'.join(list(final_dishes)[:3])}")
             if category:
                 pros.append(f"类型：{category}")
+
+            base_shop_dict: dict[str, Any] = {
+                "name": name,
+                "entity_id": entity_id,
+                "provider_id": provider_id,
+                "url": shop_url,
+                "address": location,
+                "location": location,
+                "region": region,
+                "phone": phone,
+                "opening_hours": opening_hours,
+                "rating": rating,
+                "score": rating,
+                "review_count": review_count,
+                "average_price": price,
+                "cost_per_person": price,
+                "category": category,
+                "promotions": list(promotions) if isinstance(promotions, (list, tuple)) else [],
+                "recommended_dishes": final_dishes,
+                "dishRecommendations": final_dishes,
+                "dish_details": rich_bundle["dish_details"],
+                "matched_reviews": rich_bundle["matched_reviews"],
+                "photo_gallery": rich_bundle["photo_gallery"],
+                "score_breakdown": rich_bundle["score_breakdown"],
+                "tags": [t for t in [category, region, f"评分 {rating}分" if rating else None, f"人均 ￥{price}" if price else None] if t] or list(final_dishes[:3]),
+                "image_url": cover_image,
+                "images": rich_bundle["images"],
+                "source": "dianping",
+                "status": "complete" if (rating or price or location or rich_bundle["images"]) else "partial",
+            }
+            shop_profile_dict = _merge_non_empty_profile(base_shop_dict, profile)
+            shop_profile_dict["images"] = rich_bundle["images"] or shop_profile_dict.get("images") or []
+            shop_profile_dict["image_url"] = cover_image or shop_profile_dict.get("image_url")
+            shop_profile_dict["dish_details"] = rich_bundle["dish_details"]
+            shop_profile_dict["matched_reviews"] = rich_bundle["matched_reviews"]
+            shop_profile_dict["photo_gallery"] = rich_bundle["photo_gallery"]
+            shop_profile_dict["score_breakdown"] = rich_bundle["score_breakdown"]
+
             refs = tuple(dict.fromkeys((*_string_values(entity.get("evidence_refs")), *claims_by_entity_refs(adaptation, entity_id))))
+            score_val = float(rating) if rating is not None else 0.75
+
             output.append(
                 RestaurantRecommendation(
                     name=name,
                     location=location,
-                    features=list(dishes),
+                    features=list(final_dishes),
                     source_notes=list(refs),
-                    confidence=0.6,
+                    confidence=0.75,
+                    score=score_val,
+                    rating=float(rating) if rating is not None else None,
+                    average_price=price,
                     is_recommended=True,
-                    shop_profile=dict(profile) if profile else (dict(fields) if fields else None),
+                    shop_profile=shop_profile_dict,
                     pros=pros,
+                    must_try=rich_bundle["must_try"],
                     evidence_refs=list(refs),
                     evidence_summary={
                         "claimCount": 0,
@@ -1658,6 +5040,7 @@ def _recommendations(adaptation: FoodAdaptationResult) -> list[RestaurantRecomme
                     source_gaps=[gap.model_dump(mode="json") for gap in adaptation.gaps],
                 )
             )
+
     return output
 
 
@@ -1688,11 +5071,13 @@ def _notes_from_adaptation(adaptation: FoodAdaptationResult) -> tuple[Any, ...]:
             continue
         items: Iterable[Any] = envelope.items
         if is_nested_note_observation:
-            comment_items = food_provider_comment_items(
-                (envelope.data, envelope.raw_payload, envelope.items),
-                operation=operation,
-            )
-            items = comment_items if comment_items else envelope.items
+            collected_comment_items: list[Mapping[str, Any]] = []
+            for view in (envelope.data, envelope.items, envelope.raw_payload):
+                if view is not None:
+                    collected_comment_items.extend(
+                        food_provider_comment_items(view, operation=operation)
+                    )
+            items = tuple(collected_comment_items) if collected_comment_items else envelope.items
         for item in items:
             if not isinstance(item, Mapping):
                 continue
@@ -1892,6 +5277,23 @@ def _is_internal_diagnostic(text: str) -> bool:
         "本轮不能",
         "调用中",
         "错误信息",
+        "只做到",
+        "不能直接说给用户",
+        "还不能直接",
+        "候选店铺清单",
+        "存在明显误抽",
+        "明显误抽",
+        "误抽",
+        "不是面馆",
+        "不是门店",
+        "非门店实体",
+        "核验缺口",
+        "证据尚未闭合",
+        "仍处于候选",
+        "仅完成初筛",
+        "实体抽取存在明显噪声",
+        "存在明显噪声",
+        "抽取噪声",
     )
     return any(ind in lowered for ind in indicators)
 
@@ -1941,7 +5343,11 @@ def _final_synthesis(
         base = _recommendation_summary(adaptation, outcome, recommendations)
         parts = [base]
         contradicting = ("不能给出", "无法给出", "未能识别", "不建议推荐", "0 家", "完全缺失", "无店铺", "0家")
-        if conclusion and not any(neg in conclusion for neg in contradicting):
+        if (
+            conclusion
+            and not _is_internal_diagnostic(conclusion)
+            and not any(neg in conclusion for neg in contradicting)
+        ):
             parts.append(f"终局结论：{_truncate(conclusion, 180)}")
         finding_texts = tuple(
             _truncate(str(record["text"]), 140)

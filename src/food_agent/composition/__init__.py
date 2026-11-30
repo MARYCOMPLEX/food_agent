@@ -1,5 +1,8 @@
 """Composition Root and adapter registry lifecycle."""
 
+from . import memory_runtime as _memory_runtime  # noqa: F401
+from . import platform_ops as _platform_ops  # noqa: F401
+from . import session_runtime as _session_runtime  # noqa: F401
 from .account_services import (
     AccountServiceControlPlaneError,
     AccountServiceRegistry,

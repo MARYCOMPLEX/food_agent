@@ -7,7 +7,9 @@ from typing import Any
 
 from loguru import logger
 
+from .converters import DIANPING_CITY_ID_MAP, normalize_dianping_city, sanitize_star_rating
 from .models import Favorite, Restaurant, SearchHistory, generate_restaurant_hash
+from .search_results import parse_uuid_silent
 
 
 def _first_present(data: dict[str, Any], *keys: str) -> Any:
@@ -31,6 +33,20 @@ def _normalise_provider_ref(value: Any) -> str:
     return str(value).strip() if value not in (None, "") else ""
 
 
+def parse_strict_user_uuid(value: Any) -> uuid.UUID | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, uuid.UUID):
+        return value
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return uuid.UUID(text)
+    except (ValueError, AttributeError, TypeError):
+        return None
+
+
 class RepositoryMixin:
     """Mixin: restaurant CRUD, favorites CRUD, and search history operations.
 
@@ -38,9 +54,48 @@ class RepositoryMixin:
     _row_to_restaurant, _row_to_history, _row_to_favorite_with_restaurant.
     """
 
+    DIANPING_CITY_ID_MAP = DIANPING_CITY_ID_MAP
+
+    async def _resolve_repo_pool(self) -> Any:
+        get_active = getattr(self, "ensure_active_pool", None)
+        if callable(get_active):
+            return await get_active()
+        if not getattr(self, "_initialized", False):
+            return None
+        return getattr(self, "_pool", None)
+
+    async def _resolve_user_uuid_for_read(self, user_id: str) -> uuid.UUID | None:
+        direct = parse_strict_user_uuid(user_id)
+        if direct is not None:
+            return direct
+        raw = str(user_id or "").strip()
+        if not raw:
+            return None
+        lookup = getattr(self, "get_user_by_device_id", None)
+        if callable(lookup):
+            user = await lookup(raw)
+            if user is not None:
+                return parse_strict_user_uuid(user.id)
+        return None
+
+    async def _resolve_user_uuid_for_write(self, user_id: str) -> uuid.UUID | None:
+        direct = parse_strict_user_uuid(user_id)
+        if direct is not None:
+            return direct
+        raw = str(user_id or "").strip()
+        if not raw:
+            return None
+        get_or_create = getattr(self, "get_or_create_user", None)
+        if callable(get_or_create):
+            user = await get_or_create(raw)
+            if user is not None:
+                return parse_strict_user_uuid(user.id)
+        return None
+
     async def upsert_restaurant(self, restaurant_data: dict[str, Any]) -> Restaurant | None:
         """Insert or update a restaurant."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
             return None
         name = restaurant_data.get("name")
         if not name:
@@ -53,8 +108,33 @@ class RepositoryMixin:
         trust_score = restaurant_data.get("trustScore") or restaurant_data.get("trust_score")
         if trust_score is not None:
             trust_score = round(float(trust_score), 1)
+
+        sanitized_rating = sanitize_star_rating(restaurant_data.get("rating"))
+
+        raw_city = restaurant_data.get("city")
+        if raw_city is None:
+            sp = restaurant_data.get("shopProfile") or restaurant_data.get("shop_profile")
+            if isinstance(sp, dict):
+                raw_city = sp.get("city")
+        if raw_city is None:
+            src_payload = restaurant_data.get("sourcePayload") or restaurant_data.get("source_payload")
+            if isinstance(src_payload, dict):
+                raw_city = src_payload.get("city") or (
+                    src_payload.get("raw", {}).get("cityId")
+                    if isinstance(src_payload.get("raw"), dict)
+                    else None
+                )
+        normalized_city = normalize_dianping_city(
+            raw_city,
+            restaurant_data.get("address"),
+            restaurant_data.get("location"),
+            restaurant_data.get("region"),
+            restaurant_data.get("businessArea") or restaurant_data.get("business_area"),
+            restaurant_data.get("district"),
+        )
+
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
                     INSERT INTO restaurants (
@@ -76,12 +156,20 @@ class RepositoryMixin:
                         name = EXCLUDED.name, alias = COALESCE(EXCLUDED.alias, restaurants.alias),
                         tel = COALESCE(EXCLUDED.tel, restaurants.tel),
                         address = COALESCE(EXCLUDED.address, restaurants.address),
-                        city = COALESCE(EXCLUDED.city, restaurants.city),
+                        city = CASE
+                            WHEN EXCLUDED.city IS NOT NULL AND EXCLUDED.city !~ '^[0-9]+$' THEN EXCLUDED.city
+                            WHEN restaurants.city IS NOT NULL AND restaurants.city !~ '^[0-9]+$' THEN restaurants.city
+                            ELSE NULL
+                        END,
                         district = COALESCE(EXCLUDED.district, restaurants.district),
                         region = COALESCE(EXCLUDED.region, restaurants.region),
                         business_area = COALESCE(EXCLUDED.business_area, restaurants.business_area),
                         location = COALESCE(EXCLUDED.location, restaurants.location),
-                        rating = COALESCE(EXCLUDED.rating, restaurants.rating),
+                        rating = CASE
+                            WHEN EXCLUDED.rating IS NOT NULL AND EXCLUDED.rating > 1.0 THEN EXCLUDED.rating
+                            WHEN restaurants.rating IS NOT NULL AND restaurants.rating > 1.0 THEN restaurants.rating
+                            ELSE NULL
+                        END,
                         cost = COALESCE(EXCLUDED.cost, restaurants.cost),
                         open_time = COALESCE(EXCLUDED.open_time, restaurants.open_time),
                         trust_score = COALESCE(EXCLUDED.trust_score, restaurants.trust_score),
@@ -120,11 +208,11 @@ class RepositoryMixin:
                     """,
                     restaurant_id, name,
                     restaurant_data.get("chnName") or restaurant_data.get("alias"),
-                    tel, restaurant_data.get("address"), restaurant_data.get("city"),
+                    tel, restaurant_data.get("address"), normalized_city,
                     restaurant_data.get("district"),
                     restaurant_data.get("region"),
                     restaurant_data.get("businessArea") or restaurant_data.get("business_area"),
-                    restaurant_data.get("location"), restaurant_data.get("rating"),
+                    restaurant_data.get("location"), sanitized_rating,
                     restaurant_data.get("cost"),
                     restaurant_data.get("openTime") or restaurant_data.get("open_time"),
                     trust_score,
@@ -166,10 +254,11 @@ class RepositoryMixin:
 
     async def get_restaurant(self, restaurant_id: str) -> Restaurant | None:
         """Get a restaurant by ID."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
             return None
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow("SELECT * FROM restaurants WHERE id = $1", restaurant_id)
                 return self._row_to_restaurant(row) if row else None
         except Exception as e:
@@ -180,7 +269,7 @@ class RepositoryMixin:
         """Return the durable shop-profile projection without exposing the pool."""
 
         initialized = bool(getattr(self, "_initialized", False))
-        pool = getattr(self, "_pool", None)
+        pool = await self._resolve_repo_pool()
         if not initialized or pool is None:
             return None
         normalized_name = _normalise_restaurant_name(name)
@@ -204,7 +293,18 @@ class RepositoryMixin:
                     for row in rows
                     if _normalise_restaurant_name(row.get("name")) == normalized_name
                 ]
-                return dict(matches[0]) if len(matches) == 1 else None
+                if len(matches) == 1:
+                    out = dict(matches[0])
+                    out["rating"] = sanitize_star_rating(out.get("rating"))
+                    out["city"] = normalize_dianping_city(
+                        out.get("city"),
+                        out.get("address"),
+                        out.get("location"),
+                        out.get("region"),
+                        out.get("district"),
+                    )
+                    return out
+                return None
         except Exception as exc:
             logger.debug(f"get_cached_restaurant_by_name failed: {exc}")
             return None
@@ -214,16 +314,10 @@ class RepositoryMixin:
         provider: str,
         provider_ref: str,
     ) -> dict[str, Any] | None:
-        """Return one shop profile by its immutable provider identity.
-
-        Provider references are stored as JSONB so a provider id remains the
-        durable identity even when a shop changes its display name, phone, or
-        address.  The query intentionally does not fall back to a fuzzy name
-        match: a same-name branch must never be treated as the same shop.
-        """
+        """Return one shop profile by its immutable provider identity."""
 
         initialized = bool(getattr(self, "_initialized", False))
-        pool = getattr(self, "_pool", None)
+        pool = await self._resolve_repo_pool()
         provider = _normalise_provider_name(provider)
         provider_ref = _normalise_provider_ref(provider_ref)
         if not initialized or pool is None or not provider or not provider_ref:
@@ -240,17 +334,179 @@ class RepositoryMixin:
                     provider,
                     provider_ref,
                 )
-                return dict(row) if row else None
+                if row:
+                    out = dict(row)
+                    out["rating"] = sanitize_star_rating(out.get("rating"))
+                    out["city"] = normalize_dianping_city(
+                        out.get("city"),
+                        out.get("address"),
+                        out.get("location"),
+                        out.get("region"),
+                        out.get("district"),
+                    )
+                    return out
+                return None
         except Exception as exc:
             logger.debug(f"get_cached_restaurant_by_provider_ref failed: {exc}")
             return None
 
+    async def search_cached_dianping_restaurants(
+        self,
+        brand_terms: list[str],
+        *,
+        city: str = "",
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Query verified Dianping store records cached in ``restaurants`` as a live-risk fallback.
+
+        Only returns rows carrying real Dianping signals (rating > 1.0, average_price,
+        dianping provider_ref, or dianping profile_url) so unverified XHS-only rows are ignored.
+        """
+        initialized = bool(getattr(self, "_initialized", False))
+        pool = await self._resolve_repo_pool()
+        if not initialized or pool is None or not brand_terms:
+            return []
+
+        patterns: list[str] = []
+        for term in brand_terms:
+            clean_t = str(term or "").strip()
+            if len(clean_t) >= 2:
+                pat = f"%{clean_t}%"
+                if pat not in patterns:
+                    patterns.append(pat)
+        if not patterns:
+            return []
+
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT * FROM restaurants
+                    WHERE (
+                        (rating IS NOT NULL AND rating > 1.0)
+                        OR average_price IS NOT NULL
+                        OR (
+                            provider_refs IS NOT NULL
+                            AND provider_refs ? 'dianping'
+                            AND COALESCE(provider_refs ->> 'dianping', '') !~ '^[0-9a-f]{32}$'
+                            AND COALESCE(provider_refs ->> 'dianping', '') NOT LIKE 'hist:%'
+                        )
+                        OR COALESCE(profile_url, '') ILIKE '%dianping%'
+                    )
+                    AND (
+                        name ILIKE ANY($1::text[])
+                        OR COALESCE(alias, '') ILIKE ANY($1::text[])
+                    )
+                    ORDER BY review_count DESC NULLS LAST, rating DESC NULLS LAST, updated_at DESC NULLS LAST
+                    LIMIT $2
+                    """,
+                    patterns,
+                    limit,
+                )
+        except Exception as exc:
+            logger.debug(f"search_cached_dianping_restaurants failed: {exc}")
+            return []
+
+        def _parse_json_col(val: Any, default: Any) -> Any:
+            if val is None:
+                return default
+            if isinstance(val, str):
+                try:
+                    return json.loads(val)
+                except Exception:
+                    return default
+            return val
+
+        target_city = normalize_dianping_city(city) or str(city or "").strip().removesuffix("市")
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            row_dict = dict(r)
+            row_city = normalize_dianping_city(
+                row_dict.get("city"),
+                row_dict.get("address"),
+                row_dict.get("location"),
+                row_dict.get("region"),
+                row_dict.get("business_area"),
+                row_dict.get("district"),
+            ) or ""
+            if target_city and row_city and target_city not in row_city and row_city not in target_city:
+                continue
+            prov_refs = _parse_json_col(row_dict.get("provider_refs"), {})
+            dp_id = (
+                str(prov_refs.get("dianping") or "").strip()
+                if isinstance(prov_refs, dict)
+                else ""
+            ) or f"db_cache:{row_dict.get('id')}"
+            raw_rating = sanitize_star_rating(row_dict.get("rating"))
+            rating_val = round(raw_rating, 1) if raw_rating is not None else None
+            avg_price = row_dict.get("average_price")
+            if avg_price is None and row_dict.get("cost"):
+                cost_str = str(row_dict.get("cost")).replace("¥", "").replace("￥", "").strip()
+                try:
+                    avg_price = float(cost_str)
+                except Exception:
+                    avg_price = None
+            raw_photos = _parse_json_col(row_dict.get("photos"), [])
+            photo_urls: list[str] = []
+            if isinstance(raw_photos, list):
+                for p in raw_photos:
+                    if isinstance(p, str) and p.strip():
+                        photo_urls.append(p.strip())
+                    elif isinstance(p, dict) and p.get("url"):
+                        photo_urls.append(str(p["url"]).strip())
+            img_url = str(row_dict.get("image_url") or "").strip() or (photo_urls[0] if photo_urls else None)
+            if img_url and img_url not in photo_urls:
+                photo_urls.insert(0, img_url)
+            rec_dishes = _parse_json_col(row_dict.get("recommended_dishes"), [])
+            if not rec_dishes:
+                must_try_raw = _parse_json_col(row_dict.get("must_try"), [])
+                if isinstance(must_try_raw, list):
+                    rec_dishes = [
+                        str(m.get("name") if isinstance(m, dict) else m).strip()
+                        for m in must_try_raw
+                        if (m.get("name") if isinstance(m, dict) else m)
+                    ]
+            promos = _parse_json_col(row_dict.get("promotions"), [])
+            results.append(
+                {
+                    "shop_id": dp_id,
+                    "provider_id": dp_id,
+                    "name": str(row_dict.get("name") or ""),
+                    "alias": row_dict.get("alias"),
+                    "rating": rating_val,
+                    "score": rating_val,
+                    "average_price": avg_price,
+                    "review_count": row_dict.get("review_count"),
+                    "address": row_dict.get("address") or row_dict.get("location"),
+                    "location": row_dict.get("location") or row_dict.get("address"),
+                    "region": row_dict.get("region") or row_dict.get("business_area"),
+                    "business_area": row_dict.get("business_area") or row_dict.get("region"),
+                    "city": row_city or target_city or None,
+                    "district": row_dict.get("district"),
+                    "category": row_dict.get("category"),
+                    "opening_hours": row_dict.get("open_time"),
+                    "phone": row_dict.get("tel"),
+                    "url": row_dict.get("profile_url") or row_dict.get("source_url"),
+                    "image_url": img_url,
+                    "images": photo_urls,
+                    "photos": photo_urls,
+                    "recommended_dishes": rec_dishes if isinstance(rec_dishes, list) else [],
+                    "promotions": promos if isinstance(promos, list) else [],
+                    "cached_from_db": True,
+                }
+            )
+        return results
+
     async def get_favorites(self, user_id: str) -> list[Favorite]:
         """Get all favorites for a user with full restaurant details."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return []
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return []
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     """
                     SELECT f.id, f.user_id, f.restaurant_id, f.created_at,
@@ -267,7 +523,8 @@ class RepositoryMixin:
                     FROM favorites f LEFT JOIN restaurants r ON f.restaurant_id = r.id
                     WHERE f.user_id = $1 AND f.deleted_at IS NULL
                     ORDER BY f.created_at DESC
-                    """, uuid.UUID(user_id),
+                    """,
+                    user_uuid,
                 )
                 return [self._row_to_favorite_with_restaurant(row) for row in rows]
         except Exception as e:
@@ -276,10 +533,14 @@ class RepositoryMixin:
 
     async def add_favorite(self, user_id: str, restaurant_id: str) -> Favorite | None:
         """Add a restaurant to favorites."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return None
+        user_uuid = await self._resolve_user_uuid_for_write(user_id)
+        if user_uuid is None:
             return None
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     """
                     INSERT INTO favorites (user_id, restaurant_id) VALUES ($1, $2)
@@ -287,12 +548,21 @@ class RepositoryMixin:
                         deleted_at = NULL, created_at = NOW()
                     WHERE favorites.deleted_at IS NOT NULL
                     RETURNING *
-                    """, uuid.UUID(user_id), restaurant_id,
+                    """,
+                    user_uuid,
+                    restaurant_id,
                 )
+                if row is None:
+                    row = await conn.fetchrow(
+                        "SELECT * FROM favorites WHERE user_id = $1 AND restaurant_id = $2 AND deleted_at IS NULL",
+                        user_uuid,
+                        restaurant_id,
+                    )
                 if row:
                     restaurant = await self.get_restaurant(restaurant_id)
                     return Favorite(
-                        id=row["id"], user_id=str(row["user_id"]),
+                        id=row["id"],
+                        user_id=str(row["user_id"]),
                         restaurant_id=row["restaurant_id"],
                         restaurant=restaurant.to_dict() if restaurant else None,
                         created_at=row["created_at"],
@@ -304,14 +574,20 @@ class RepositoryMixin:
 
     async def remove_favorite(self, user_id: str, restaurant_id: str) -> bool:
         """Soft delete a restaurant from favorites."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return False
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return False
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 result = await conn.execute(
                     "UPDATE favorites SET deleted_at = NOW() "
                     "WHERE user_id = $1 AND restaurant_id = $2 AND deleted_at IS NULL",
-                    uuid.UUID(user_id), restaurant_id)
+                    user_uuid,
+                    restaurant_id,
+                )
                 return "UPDATE" in result
         except Exception as e:
             logger.error(f"remove_favorite failed: {e}")
@@ -319,14 +595,20 @@ class RepositoryMixin:
 
     async def check_favorite(self, user_id: str, restaurant_id: str) -> bool:
         """Check if a restaurant is in favorites (not soft-deleted)."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return False
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return False
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 exists = await conn.fetchval(
                     "SELECT EXISTS(SELECT 1 FROM favorites "
                     "WHERE user_id = $1 AND restaurant_id = $2 AND deleted_at IS NULL)",
-                    uuid.UUID(user_id), restaurant_id)
+                    user_uuid,
+                    restaurant_id,
+                )
                 return exists or False
         except Exception as e:
             logger.error(f"check_favorite failed: {e}")
@@ -334,29 +616,42 @@ class RepositoryMixin:
 
     async def get_history(self, user_id: str, limit: int = 20, offset: int = 0) -> list[SearchHistory]:
         """Get search history for a user."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return []
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return []
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     "SELECT * FROM search_history WHERE user_id = $1 "
                     "ORDER BY created_at DESC LIMIT $2 OFFSET $3",
-                    uuid.UUID(user_id), limit, offset,
+                    user_uuid,
+                    limit,
+                    offset,
                 )
                 return [self._row_to_history(row) for row in rows]
         except Exception as e:
             logger.error(f"get_history failed: {e}")
             return []
 
+    get_search_history = get_history
+
     async def get_history_count(self, user_id: str) -> int:
         """Get total history count for a user."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return 0
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return 0
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 return await conn.fetchval(
                     "SELECT COUNT(*) FROM search_history WHERE user_id = $1",
-                    uuid.UUID(user_id)) or 0
+                    user_uuid,
+                ) or 0
         except Exception as e:
             logger.error(f"get_history_count failed: {e}")
             return 0
@@ -366,30 +661,66 @@ class RepositoryMixin:
         status: str = "loading", results_count: int = 0, location: str | None = None,
     ) -> SearchHistory | None:
         """Add a search to history."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
             return None
+        user_uuid = await self._resolve_user_uuid_for_write(user_id)
+        if user_uuid is None:
+            return None
+        parsed_sid = parse_uuid_silent(session_id) if session_id else None
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     "INSERT INTO search_history (user_id, session_id, query, status, results_count, location) "
                     "VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
-                    uuid.UUID(user_id), uuid.UUID(session_id) if session_id else None,
-                    query, status, results_count, location,
+                    user_uuid,
+                    parsed_sid,
+                    query,
+                    status,
+                    results_count,
+                    location,
                 )
                 return self._row_to_history(row) if row else None
         except Exception as e:
             logger.error(f"add_history failed: {e}")
             return None
 
+    add_search_history = add_history
+
+    async def create_search_history(
+        self,
+        *,
+        session_id: str,
+        query: str,
+        status: str = "loading",
+        user_id: str | None = None,
+        location: str | None = None,
+    ) -> SearchHistory | None:
+        """Compatibility helper wiring session-based search admission into ``search_history``."""
+        uid = user_id or getattr(self, "ANONYMOUS_USER_ID", "00000000-0000-0000-0000-000000000000")
+        return await self.add_history(
+            user_id=uid,
+            query=query,
+            session_id=session_id,
+            status=status,
+            location=location,
+        )
+
     async def delete_history(self, user_id: str, history_id: int) -> bool:
         """Delete a single history item."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return False
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return False
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 result = await conn.execute(
                     "DELETE FROM search_history WHERE user_id = $1 AND id = $2",
-                    uuid.UUID(user_id), history_id)
+                    user_uuid,
+                    history_id,
+                )
                 return "DELETE" in result
         except Exception as e:
             logger.error(f"delete_history failed: {e}")
@@ -397,12 +728,18 @@ class RepositoryMixin:
 
     async def clear_history(self, user_id: str) -> int:
         """Clear all history for a user."""
-        if not self._initialized or not self._pool:
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
+            return 0
+        user_uuid = await self._resolve_user_uuid_for_read(user_id)
+        if user_uuid is None:
             return 0
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 result = await conn.execute(
-                    "DELETE FROM search_history WHERE user_id = $1", uuid.UUID(user_id))
+                    "DELETE FROM search_history WHERE user_id = $1",
+                    user_uuid,
+                )
                 return int(result.split()[-1])
         except Exception as e:
             logger.error(f"clear_history failed: {e}")
@@ -412,21 +749,28 @@ class RepositoryMixin:
         self, session_id: str, status: str, results_count: int | None = None,
     ) -> bool:
         """Update search history status by session_id."""
-        if not self._initialized or not self._pool:
+        parsed_sid = parse_uuid_silent(session_id)
+        if parsed_sid is None:
+            return False
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
             return False
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 if results_count is not None:
                     await conn.execute(
                         "UPDATE search_history SET status = $1, results_count = $2, "
                         "updated_at = NOW() WHERE session_id = $3",
-                        status, results_count, uuid.UUID(session_id),
+                        status,
+                        results_count,
+                        parsed_sid,
                     )
                 else:
                     await conn.execute(
                         "UPDATE search_history SET status = $1, updated_at = NOW() "
                         "WHERE session_id = $2",
-                        status, uuid.UUID(session_id),
+                        status,
+                        parsed_sid,
                     )
                 return True
         except Exception as e:
@@ -435,13 +779,17 @@ class RepositoryMixin:
 
     async def get_history_by_session(self, session_id: str) -> SearchHistory | None:
         """Get search history by session_id."""
-        if not self._initialized or not self._pool:
+        parsed_sid = parse_uuid_silent(session_id)
+        if parsed_sid is None:
+            return None
+        pool = await self._resolve_repo_pool()
+        if not self._initialized or not pool:
             return None
         try:
-            async with self._pool.acquire() as conn:
+            async with pool.acquire() as conn:
                 row = await conn.fetchrow(
                     "SELECT * FROM search_history WHERE session_id = $1",
-                    uuid.UUID(session_id),
+                    parsed_sid,
                 )
                 return self._row_to_history(row) if row else None
         except Exception as e:

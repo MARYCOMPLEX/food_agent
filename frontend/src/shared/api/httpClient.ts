@@ -1,5 +1,5 @@
 import type { ApiResponse } from '../contracts'
-import { API_BASE_URL, getDefaultHeaders } from './config'
+import { getDefaultHeaders, resolveApiUrl } from './config'
 import { ApiError, TimeoutError, handleApiError } from './errors'
 
 export interface RequestOptions extends RequestInit {
@@ -13,7 +13,7 @@ export async function request<T = any>(
 ): Promise<T> {
   const { timeoutMs = 30000, params, ...fetchOptions } = options
 
-  let url = endpoint.startsWith('http') ? endpoint : `${API_BASE_URL}${endpoint}`
+  let url = resolveApiUrl(endpoint)
 
   if (params) {
     const searchParams = new URLSearchParams()

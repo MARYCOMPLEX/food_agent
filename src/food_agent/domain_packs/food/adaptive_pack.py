@@ -63,20 +63,38 @@ _XHS_COMMENTS_ARGUMENTS = frozenset(
 _DIANPING_SEARCH_ARGUMENTS = frozenset(
     {
         "keyword",
+        "keywords",
+        "query",
         "city",
         "city_id",
         "channel_id",
         "category_id",
+        "category_ids",
         "region_id",
+        "region_ids",
         "sort",
         "min_price",
         "max_price",
+        "extra_filters",
+        "url_suffix",
         "page",
     }
 )
 _DIANPING_DETAIL_ARGUMENTS = frozenset({"shop_id", "detail_url", "timeout_seconds"})
 _DIANPING_REVIEWS_ARGUMENTS = frozenset(
-    {"shop_id", "offset", "sort", "review_filter", "tag_name", "timeout_seconds"}
+    {
+        "shop_id",
+        "offset",
+        "page",
+        "sort",
+        "review_filter",
+        "filter_type",
+        "tag_name",
+        "max_pages",
+        "limit",
+        "hydrate_details",
+        "timeout_seconds",
+    }
 )
 
 
@@ -383,6 +401,11 @@ def provider_comment_items(value: Any, *, operation: str | None = None) -> tuple
         ("comments", "items"),
         ("comments", "comments"),
         ("comments",),
+        ("items", "comments", "items"),
+        ("items", "comments", "comments"),
+        ("items", "comments"),
+        ("data", "items", "comments", "items"),
+        ("data", "items", "comments"),
         ("notes", "comments", "items"),
         ("notes", "comments", "comments"),
         ("notes", "comments"),
@@ -404,11 +427,15 @@ def provider_comment_items(value: Any, *, operation: str | None = None) -> tuple
     for path in paths:
         found, candidates = _rows_at_paths(payload, (path,))
         if found:
-            rows.extend(
-                candidate
-                for candidate in candidates
-                if isinstance(candidate, Mapping)
-            )
+            for candidate in candidates:
+                if isinstance(candidate, Mapping):
+                    rows.append(candidate)
+                    for reply_key in ("replies_detail", "sub_comments", "subComments", "reply_list"):
+                        nested_replies = candidate.get(reply_key)
+                        if isinstance(nested_replies, (list, tuple)):
+                            for reply_row in nested_replies:
+                                if isinstance(reply_row, Mapping) and _comment_row_shape(reply_row):
+                                    rows.append(reply_row)
 
     unique: list[Mapping[str, Any]] = []
     seen: set[tuple[str, ...]] = set()
@@ -695,15 +722,17 @@ class FoodInvestigationGoal:
 
     goal_id: str = "food.restaurant-recommendation"
     objective: str = (
-        "Identify restaurants and dishes supported by trustworthy local food "
-        "experience evidence, then fill public shop facts when useful."
+        "Stage 1 (Xiaohongshu comments): analyze authentic diner comments to discover "
+        "candidate shop names, local consensus, and pitfall signals. Stage 2 (Dianping): "
+        "hydrate authoritative store details including photos, average price, ratings, "
+        "address/geolocation, opening hours, recommended dishes, and structured reviews."
     )
     primary_evidence: tuple[str, ...] = (FoodEvidenceType.XHS_COMMENT.value,)
     secondary_evidence: tuple[str, ...] = (FoodEvidenceType.DIANPING_PROFILE.value,)
     success_criteria: tuple[str, ...] = (
-        "candidate shops have comment-backed claims",
-        "unresolved high-signal controversies are surfaced",
-        "structured profile fields remain source-attributed",
+        "candidate shop names are mined from authentic XHS diner comments rather than marketing titles",
+        "unresolved high-signal controversies in comments are surfaced",
+        "authoritative store photos, prices, ratings, addresses, and dishes are hydrated from Dianping",
     )
 
     @property
@@ -753,6 +782,7 @@ class ShopStructuredFields:
         "url",
         "image_url",
         "images",
+        "photos",
         "address",
         "city",
         "district",
@@ -769,11 +799,14 @@ class ShopStructuredFields:
         "average_price",
         "category",
         "opening_hours",
+        "business_hours",
         "source_url",
         "recommended_dishes",
         "promotions",
         "tags",
         "attributes",
+        "score_breakdown",
+        "review_items",
         "review_completeness",
         "source_payload",
         "source_updated_at",
@@ -1465,6 +1498,30 @@ class FoodAdaptivePack:
                     if direct_comment_observation
                     else len(comment_items)
                 )
+                single_note_shop_by_id: dict[str, str] = {}
+                if is_note_observation and nested_comment_items and envelope.items:
+                    for note_item in envelope.items:
+                        if not isinstance(note_item, Mapping):
+                            continue
+                        nid = self._first_string(note_item, "note_id", "noteId", "id")
+                        note_comms = note_item.get("comments")
+                        has_real_comms = (
+                            (isinstance(note_comms, (list, tuple)) and len(note_comms) > 0)
+                            or (isinstance(note_comms, Mapping) and bool(note_comms.get("items")))
+                        )
+                        if not nid or not has_real_comms:
+                            continue
+                        note_blob = " ".join(
+                            part
+                            for part in (
+                                self._first_string(note_item, "title", "display_title") or "",
+                                self._first_string(note_item, "desc", "summary") or "",
+                            )
+                            if part
+                        )
+                        note_shops = self._extract_shops_from_text(note_blob)
+                        if len(note_shops) == 1:
+                            single_note_shop_by_id[nid] = note_shops[0]
                 for item in comment_items:
                     if not isinstance(item, Mapping):
                         self._add_gap(
@@ -1479,19 +1536,35 @@ class FoodAdaptivePack:
                         )
                         continue
                     observed_comments += 1
-                    comments.append(cast(JsonValue, dict(item)))
+                    effective_item: Mapping[str, Any] = item
+                    if single_note_shop_by_id:
+                        c_nid = self._first_string(item, "note_id", "noteId", "document_id")
+                        c_txt = self._first_string(item, "text", "content", "comment", "body") or ""
+                        has_explicit_shop = bool(
+                            self.string_values(
+                                item.get("mentioned_shops", item.get("shop_mentions", item.get("shops")))
+                            )
+                            or self._first_string(item, "shop_name", "restaurant", "entity_name")
+                            or self._extract_shops_from_text(c_txt)
+                        )
+                        if c_nid and c_nid in single_note_shop_by_id and not has_explicit_shop and len(c_txt.strip()) >= 6:
+                            effective_item = {
+                                **dict(item),
+                                "mentioned_shops": [single_note_shop_by_id[c_nid]],
+                            }
+                    comments.append(cast(JsonValue, dict(effective_item)))
                     raw_item = item.get("raw_payload", item.get("raw", item))
                     if self.declaration.comment_deep_fetch.preserve_raw_comments:
                         raw_comments.append(raw_item)
                     comment_claims, comment_entities = self._extract_comment(
-                        envelope, item, claims, entities, sentiment_by_entity
+                        envelope, effective_item, claims, entities, sentiment_by_entity
                     )
                     for claim in comment_claims:
                         claims[claim.claim_id] = claim
                     for entity in comment_entities:
                         self._merge_entity(entities, entity)
                     self._extract_explicit_controversies(
-                        envelope, item, controversies, provider_payload_refs
+                        envelope, effective_item, controversies, provider_payload_refs
                     )
             elif self._is_place_search_observation(envelope):
                 for item in envelope.items:
@@ -1646,12 +1719,16 @@ class FoodAdaptivePack:
             for entity in entities.values()
             if entity.get("entity_type") == FoodEntityType.SHOP.value
             and entity.get("candidate")
+            and entity.get("status") != "rejected"
+            and not entity.get("rejected")
         )
         if candidate_count == 0:
             candidate_count = sum(
                 1
                 for entity in entities.values()
                 if entity.get("entity_type") == FoodEntityType.SHOP.value
+                and entity.get("status") != "rejected"
+                and not entity.get("rejected")
             )
         dimensions = dict(adaptation.coverage.dimensions)
         dimensions["entities"] = 1.0 if candidate_count else 0.0
@@ -1778,23 +1855,61 @@ class FoodAdaptivePack:
             if name
             else None
         )
-        if entity_id is not None:
-            self._merge_entity(
-                entities,
-                {
-                    "entity_id": entity_id,
-                    "entity_type": FoodEntityType.SHOP.value,
-                    "name": name,
-                    "normalized_name": self._normalize_name(name),
-                    "status": "candidate",
-                    "candidate": True,
-                    "evidence_refs": list(refs),
-                    "raw_comment_refs": list(refs),
-                    "dishes": list(dishes),
-                    "source": "model_critic",
-                    **({"provider_id": provider_id} if provider_id else {}),
-                },
-            )
+        rejection_markers = (
+            "不能作为候选",
+            "不作为候选",
+            "非店铺",
+            "不是店铺",
+            "不是可核验的店铺名",
+            "不是有效店铺",
+            "实为小红书笔记",
+            "笔记标题",
+            "不能纳入推荐池",
+            "不纳入推荐池",
+            "非实体",
+            "非餐厅",
+            "建议剔除",
+            "排除候选",
+            "无法作为候选",
+            "排除",
+        )
+        is_rejection = bool(claim_text and any(marker in claim_text for marker in rejection_markers))
+        if is_rejection:
+            demoted_names = set()
+            if name:
+                demoted_names.add(name)
+            if claim_text:
+                for q in re.findall(r'[“"「【《]([^“”"」】》]{2,20})[”"」】》]', claim_text):
+                    demoted_names.add(q)
+                for eid, ent in list(entities.items()):
+                    ent_name = str(ent.get("name") or "")
+                    if ent_name and ent_name in claim_text:
+                        demoted_names.add(ent_name)
+            for d_name in demoted_names:
+                eid = self._entity_id(FoodEntityType.SHOP.value, d_name)
+                if eid in entities:
+                    entities[eid]["candidate"] = False
+                    entities[eid]["status"] = "rejected"
+                    entities[eid]["rejected"] = True
+                    entities[eid]["rejection_reason"] = claim_text
+        elif entity_id is not None:
+            if not self._is_invalid_shop_name(name):
+                self._merge_entity(
+                    entities,
+                    {
+                        "entity_id": entity_id,
+                        "entity_type": FoodEntityType.SHOP.value,
+                        "name": name,
+                        "normalized_name": self._normalize_name(name),
+                        "status": "candidate",
+                        "candidate": True,
+                        "evidence_refs": list(refs),
+                        "raw_comment_refs": list(refs),
+                        "dishes": list(dishes),
+                        "source": "model_critic",
+                        **({"provider_id": provider_id} if provider_id else {}),
+                    },
+                )
         if not claim_text:
             return
         sentiment = self._normalize_sentiment(row)
@@ -1999,18 +2114,31 @@ class FoodAdaptivePack:
         has_comment_candidates = any(
             bool(e.get("candidate", False)) for e in profiles_by_entity.values()
         )
+        ranked_entity_ids = sorted(
+            profiles_by_entity,
+            key=lambda eid: (
+                -(1 if profiles_by_entity[eid].get("source") == "model_critic" else 0),
+                -len(profiles_by_entity[eid].get("raw_comment_refs") or ()),
+                -len(profiles_by_entity[eid].get("evidence_refs") or ()),
+                eid,
+            ),
+        )
         detail_candidate_count = 0
-        for entity_id in sorted(profiles_by_entity):
+        for entity_id in ranked_entity_ids:
             entity = profiles_by_entity[entity_id]
+            if entity.get("rejected") or entity.get("status") == "rejected":
+                continue
             is_cand = bool(entity.get("candidate", False))
             if not is_cand:
                 if has_comment_candidates or detail_candidate_count >= 5:
                     continue
-            detail_candidate_count += 1
             if entity.get("status") == "enriched" or entity_id in {
                 str(profile.get("entity_id")) for profile in result.profiles
             }:
                 continue
+            detail_candidate_count += 1
+            if detail_candidate_count > 8:
+                break
             name = str(entity.get("name") or entity_id)
             refs = self._string_tuple(entity.get("evidence_refs"))
             provider_id = self._provider_id(entity)
@@ -2022,8 +2150,8 @@ class FoodAdaptivePack:
                     {"shop_id": provider_id},
                 )
                 reason = (
-                    "fill a candidate shop's structured public profile from "
-                    "secondary Dianping data"
+                    "hydrate authoritative store photos, price, rating, address, "
+                    "hours, and signature dishes from Dianping"
                 )
                 trigger = "candidate_entity"
             else:
@@ -2037,7 +2165,7 @@ class FoodAdaptivePack:
                 if city_val:
                     search_params["city"] = city_val
                 arguments = self._schema_arguments(capability, search_params)
-                reason = "resolve a candidate shop's Dianping identity before profile detail"
+                reason = "resolve XHS-comment-discovered shop on Dianping to fetch authoritative store details"
                 trigger = "candidate_entity_lookup"
             action = self._action(
                 run_id=run_id,
@@ -2045,7 +2173,7 @@ class FoodAdaptivePack:
                 kind=kind,
                 arguments=arguments,
                 reason=reason,
-                priority=50,
+                priority=80,
                 evidence_refs=refs,
                 entity_id=entity_id,
                 source="dianping",
@@ -2333,6 +2461,12 @@ class FoodAdaptivePack:
         explicit_ref = self._first_string(item, "evidence_ref", "comment_ref", "ref")
         evidence_ref = explicit_ref or self._comment_ref(envelope.source, note_id, comment_id)
         text = self._first_string(item, "text", "content", "comment", "body", "title", "summary", "desc") or ""
+        desc_extra = self._first_string(item, "desc", "summary") or ""
+        full_text_for_dishes = (
+            f"{text}\n{desc_extra}".strip()
+            if desc_extra and desc_extra not in text
+            else text
+        )
         sentiment = self._normalize_sentiment(item)
         correction = bool(item.get("is_correction", item.get("correction", False)))
         shops = self.string_values(
@@ -2341,13 +2475,15 @@ class FoodAdaptivePack:
         direct_shop = self._first_string(item, "shop_name", "restaurant", "entity_name")
         if direct_shop:
             shops = tuple(dict.fromkeys((*shops, direct_shop)))
-        if not shops and text:
-            discovered_shops = self._extract_shops_from_text(text)
+        if not shops and full_text_for_dishes:
+            discovered_shops = self._extract_shops_from_text(full_text_for_dishes)
             if discovered_shops:
                 shops = discovered_shops
         dishes = self.string_values(
             item.get("mentioned_dishes", item.get("dish_mentions", item.get("dishes")))
         )
+        if not dishes and full_text_for_dishes:
+            dishes = self.extract_dishes_from_text(full_text_for_dishes)
         payload_ref = self._item_payload_ref(item, envelope)
         claim_rows = item.get("claims")
         claim_inputs = claim_rows if isinstance(claim_rows, (list, tuple)) else ()
@@ -2585,6 +2721,73 @@ class FoodAdaptivePack:
             result["provider_refs"] = {"dianping": provider_id}
         return result
 
+    @staticmethod
+    def is_valid_shop_media_url(url: str) -> bool:
+        """Filter out UI icons, avatars, badges, QR codes, and data URIs from scraped shop media."""
+        if not isinstance(url, str):
+            return False
+        trimmed = url.strip()
+        if not trimmed.startswith(("http://", "https://")):
+            return False
+        lowered = trimmed.casefold()
+        blocked_tokens = (
+            ".svg",
+            "travelcube/",
+            "codeman/",
+            "cippiccenter/",
+            "/gpa/",
+            "userheadpic",
+            "avatar",
+            "favicon",
+            "logo",
+            "badge",
+            "emoji",
+            "blank.gif",
+            "1x1",
+        )
+        return not any(tok in lowered for tok in blocked_tokens)
+
+    @staticmethod
+    def media_url_dedup_key(url: str) -> str:
+        """Canonicalize CDN photo URLs across http/https, query strings, and WebP resize suffixes."""
+        raw = url.strip()
+        raw = re.sub(r'^https?://', '', raw, flags=re.IGNORECASE)
+        raw = raw.split('?', 1)[0].split('#', 1)[0]
+        raw = raw.split('!', 1)[0].split('@', 1)[0]
+        return raw.casefold()
+
+    @classmethod
+    def clean_media_urls(cls, *sources: Any) -> list[str]:
+        """Extract deduplicated valid HTTP(S) food/shop photo URLs from strings, lists, or image dicts."""
+        collected: list[str] = []
+        seen: set[str] = set()
+
+        def _push(candidate: Any) -> None:
+            if isinstance(candidate, str):
+                if cls.is_valid_shop_media_url(candidate):
+                    u = candidate.strip()
+                    key = cls.media_url_dedup_key(u)
+                    if key not in seen:
+                        seen.add(key)
+                        collected.append(u)
+            elif isinstance(candidate, Mapping):
+                for k in ("large_url", "url", "url_default", "thumbnail_url", "image_url", "src"):
+                    val = candidate.get(k)
+                    if isinstance(val, str) and cls.is_valid_shop_media_url(val):
+                        u = val.strip()
+                        key = cls.media_url_dedup_key(u)
+                        if key not in seen:
+                            seen.add(key)
+                            collected.append(u)
+                        break
+            elif isinstance(candidate, (list, tuple)):
+                for sub in candidate:
+                    _push(sub)
+
+        for src in sources:
+            _push(src)
+        return collected
+
     def _extract_profile(
         self,
         envelope: ObservationEnvelope,
@@ -2602,21 +2805,26 @@ class FoodAdaptivePack:
         name = self._first_string(item, "name", "shop_name", "restaurant_name")
         if not name:
             name = self._first_string(envelope.metadata, "entity_name", "shop_name", "name")
-        if not name and provider_id:
-            # Detail/review payloads often omit the shop name because it was
-            # already present on the preceding search card.  Match by the
-            # retained provider identity so the hydrated profile enriches the
-            # original name-based Food entity.
+        matched_search_fields: Mapping[str, Any] = {}
+        if provider_id:
+            # Detail/review payloads often omit the shop name or rating/price
+            # already present on the preceding search card. Match by retained
+            # provider identity so the hydrated profile enriches the original
+            # name-based Food entity without losing search-card facts.
             for entity in entities.values():
-                if str(entity.get("provider_id") or "") == provider_id:
-                    name = self._first_string(entity, "name")
-                    if name:
-                        break
+                ent_pid = str(entity.get("provider_id") or "")
                 provider_refs = entity.get("provider_refs")
-                if isinstance(provider_refs, Mapping) and str(
-                    provider_refs.get("dianping") or provider_refs.get("dp") or ""
-                ) == provider_id:
-                    name = self._first_string(entity, "name")
+                ref_pid = (
+                    str(provider_refs.get("dianping") or provider_refs.get("dp") or "")
+                    if isinstance(provider_refs, Mapping)
+                    else ""
+                )
+                if provider_id in {ent_pid, ref_pid}:
+                    if not name:
+                        name = self._first_string(entity, "name")
+                    sf = entity.get("structured_fields")
+                    if isinstance(sf, Mapping) and sf:
+                        matched_search_fields = sf
                     if name:
                         break
         name = name or "unknown"
@@ -2625,11 +2833,65 @@ class FoodAdaptivePack:
         # candidate entity.  Keep that provider id as provenance instead of
         # allowing connector identity to replace domain identity.
         entity_id = self._entity_id(FoodEntityType.SHOP.value, name)
-        fields = {
-            key: cast(JsonValue, item[key])
-            for key in self.shop_fields
-            if key in item
-        }
+        if not matched_search_fields and entity_id in entities:
+            sf = entities[entity_id].get("structured_fields")
+            if isinstance(sf, Mapping):
+                matched_search_fields = sf
+
+        fields: dict[str, JsonValue] = {}
+        for key in self.shop_fields:
+            if key in matched_search_fields and not _is_empty_value(matched_search_fields[key]):
+                fields[key] = cast(JsonValue, matched_search_fields[key])
+        for key in self.shop_fields:
+            if key in item and not _is_empty_value(item[key]):
+                fields[key] = cast(JsonValue, item[key])
+
+        if not fields.get("opening_hours") and fields.get("business_hours"):
+            fields["opening_hours"] = fields["business_hours"]
+
+        review_rows = fields.get("review_items")
+        review_image_sources: list[Any] = []
+        review_dishes: list[str] = list(self.string_values(fields.get("recommended_dishes")))
+        score_sums: dict[str, float] = {}
+        score_counts: dict[str, int] = {}
+        if isinstance(review_rows, list):
+            for rev in review_rows:
+                if not isinstance(rev, Mapping):
+                    continue
+                if rev.get("images"):
+                    review_image_sources.append(rev.get("images"))
+                for d in self.string_values(rev.get("recommended_dishes")):
+                    if d not in review_dishes:
+                        review_dishes.append(d)
+                sb = rev.get("score_breakdown")
+                if isinstance(sb, Mapping):
+                    for sk, sv in sb.items():
+                        if isinstance(sv, (int, float)) and not isinstance(sv, bool):
+                            score_sums[str(sk)] = score_sums.get(str(sk), 0.0) + float(sv)
+                            score_counts[str(sk)] = score_counts.get(str(sk), 0) + 1
+
+        cleaned_images = self.clean_media_urls(
+            fields.get("image_url"),
+            fields.get("images"),
+            fields.get("photos"),
+            *review_image_sources,
+        )
+        if cleaned_images:
+            fields["images"] = cast(JsonValue, cleaned_images)
+            if not fields.get("image_url") or not self.is_valid_shop_media_url(str(fields.get("image_url") or "")):
+                fields["image_url"] = cleaned_images[0]
+        if review_dishes:
+            fields["recommended_dishes"] = cast(JsonValue, review_dishes)
+        if not fields.get("score_breakdown") and score_sums:
+            fields["score_breakdown"] = cast(
+                JsonValue,
+                {
+                    k: round(score_sums[k] / score_counts[k], 1)
+                    for k in score_sums
+                    if score_counts.get(k)
+                },
+            )
+
         fields["name"] = name
         fields["entity_id"] = entity_id
         if provider_id:
@@ -2882,40 +3144,362 @@ class FoodAdaptivePack:
                     note_ids.append(note_id)
         return tuple(note_ids)
 
+    _GENERIC_SHOP_NAMES = frozenset(
+        {
+            "海鲜大排档", "特色小吃", "火锅店", "烧烤店", "融合菜餐厅", "家常菜馆", "本地老店",
+            "连岛的饭店", "景区的饭店", "附近的饭店", "周边的饭店", "路边的饭店", "门口的饭店",
+            "市区的饭店", "海边的饭店", "当地的饭店", "连岛海鲜", "景区海鲜", "大众点评", "小红书",
+            "家常菜", "特色菜", "招牌菜", "地方菜", "东北菜", "鲁菜", "川菜", "淮扬菜", "苏帮菜", "本帮菜", "湘菜",
+            "青岛", "青岛美食", "青岛本地美食", "苏州", "苏州美食", "美食", "美食合集", "美食推荐",
+            "啤酒屋", "网红餐厅", "网红店", "大排档", "老味道", "小吃部", "私房菜", "饭店", "餐厅", "酒家",
+            "大院", "排档", "小院", "海鲜馆", "菜馆", "烧烤", "火锅", "烤肉", "水饺", "馄饨", "包子", "汤包",
+            "小店", "破店", "好店", "名店", "宝藏店", "宝藏小店", "夫妻店", "路边摊", "苍蝇馆", "苍蝇馆子",
+            "小饭馆", "小餐馆", "小面馆", "小菜馆", "老饭馆", "老面馆", "老菜馆", "快餐店", "面馆", "面庄", "老字号",
+            "十年老店", "二十年老店", "三十年老店", "百年老店", "几十年老店", "多年老店", "手工馄饨", "手工水饺", "手工馄饨饺子",
+            "砂锅馄饨", "皮蛋馄饨", "泡泡馄饨", "黄油烤肉", "天价烧烤", "韩国烤肉", "日式烧肉", "齐齐哈尔烤肉", "地摊火锅",
+            "笔记", "日记", "周记", "游记", "印记", "标记", "忘记", "忘了记", "手工记", "要到居", "验券", "图一", "图二", "不会", "商业街", "步行街",
+        }
+    )
+    _INVALID_TITLE_PATTERNS = re.compile(
+        r'(?:不吃|必吃|后悔|攻略|合集|测评|指南|盘点|清单|排行|第[一二三四五六七八九十0-9]+名|'
+        r'打卡地|推荐榜|必打卡|美食街|夜市|一条街|小吃街|探店记|美食荒漠|必点|避坑|到底是谁在|千万别去|别去|吃完会用一生怀念|'
+        r'吃到了|吃到过|终于吃到|第一次吃|人生美式|人生烤肉|人生火锅|人生小店|极品穷鬼|穷鬼烤肉|穷鬼火锅|穷鬼套餐|'
+        r'[一二三四五六七八九十0-9]+刷|好便宜|好好吃|巨好吃|超好吃|太好吃|香迷糊|馋哭|天花板|绝绝子|感谢|按头安利|谁懂|救命|'
+        r'今天吃|吃了什么|吃什么|去哪吃|去哪儿|打工人|停车费|抹零|宝藏餐厅|日常分享)'
+    )
+    _AGE_OR_SIZE_GENERIC_SHOP_RE = re.compile(
+        r'^(?:[一二三四五六七八九十百千万两几多0-9]+(?:个?月|年|十年|百年)|'
+        r'本地|当地|社区|街边|路边|巷子|无名|正宗|地道|老式|传统|普通|一般|网红|宝藏)老店$|'
+        r'^(?:[一二三四五六七八九十百千万两几多0-9]+(?:个?月|年|十年|百年))?'
+        r'(?:本地|当地|社区|街边|路边|巷子|无名|正宗|地道|老式|传统|普通|一般|网红|宝藏)?'
+        r'(?:小店|破店|好店|名店|网红店|宝藏店|夫妻店|路边摊|大排档|小饭馆|小餐馆|小面馆|小菜馆|'
+        r'苍蝇馆|苍蝇馆子|老字号|私房菜馆?|家常菜馆?|快餐店|小吃店|早餐店|夜宵店|烧烤摊|烧烤店|火锅店)$'
+    )
+    _GENERIC_REGION_CATEGORY_RE = re.compile(
+        r'^(?:苏州|虎丘|姑苏|吴中|相城|园区|苏州园区|工业园区|昆山|常熟|太仓|张家港|无锡|常州|南京|上海|杭州|宁波|温州|'
+        r'徐州|东北|重庆|成都|四川|湖南|江西|安徽|河南|山东|新疆|潮汕|广东|台湾|兰州|沙县|淮南|云南|贵州|陕西|西北|'
+        r'日式|韩式|美式|泰式|俄式|齐齐哈尔|延边|炭火|果木|烟熏|泥炉|街坊|'
+        r'极品|穷鬼|宝藏|神仙|平价|便宜|自助|顶流|网红|超火|热门|好吃|超绝|绝美|人生|性价比|高性价比|top级?|TOP级?|'
+        r'正宗|地道|手工|现包|现炒|特色|传统|本地|社区|街边|路边|老式|无名|一家|那家|这家|两家)+'
+        r'(?:烧烤|烧肉|火锅|烤肉|面馆|面庄|拉面|菜馆|饭店|餐厅|小吃|小吃部|馄饨|水饺|饺子|馄饨饺子|汤包|包子|'
+        r'麻辣烫|大排档|排档|私房菜|家常菜|湘菜馆?|川菜馆?|本帮菜|苏帮菜|鲁菜馆?|东北菜)$'
+    )
+    _CONVERSATIONAL_CLAUSE_NOISE_RE = re.compile(
+        r'(?:上的|里的|边的|口的|旁的|对面的|附近的|周边的|这边的|那边的|一家的|那家的|这家的|'
+        r'或者|还是|只有|没有|全是|都是|不算|不能算|算不上|其实|从来不|自己搜|看着就|道道有|每次|相互|就在|开在|'
+        r'附近能有|周边能有|附近有|怎么会有|为什么|到底有没有|有没有|能有|是朋友|味道都|吃去吧|'
+        r'想吃|爱吃|哪有|哪里有|哪家|天价|刷到几次|刷到过|之前看见|看见一家|新开了个|里面停了|停了一辆|大大小小|'
+        r'是我比较喜欢|是我吃|看了好多|破坏了|外卖点过|多收钱|喝到半夜|只能到店|太远了|'
+        r'搜了一下|搜苏州|请问|宝宝是|只推荐|这一家|也不是|很么|一直会|会记|之前是|之前这家|以前是|啥这|怎么这)'
+    )
+    _NON_SHOP_LANDMARK_RE = re.compile(
+        r'(?:教堂|博物馆|广场|公园|海水浴场|世博园|景区|景点|火车站|机场|学校|大学|医院|地铁站|公交站|'
+        r'天主教堂|基督教堂|栈桥|八大关|奥帆中心|五四广场|红绿灯|十字路口|停车场|售票处|游客中心)$|'
+        r'(?:花园|雅苑|新村|小区|公寓|大厦|写字楼|锦苑|佳苑|名苑|华庭|景苑|公馆|'
+        r'万象天地|万象城|苏州中心|大悦城|龙湖天街|天街|吾悦广场|印象城|久光百货|美罗百货|新光天地|诚品生活|比斯特|'
+        r'园区|工业园|科技园|产业园|创业园|软件园|创意园|植物园|动物园|游乐园|生态园|文化园|博览园|校园|家园|庄园|果园|茶园)$|'
+        r'^(?:苏州|虎丘|姑苏|吴中|相城|昆山|常熟|无锡|常州|南京|上海|杭州|北京|青岛|连云港)园$'
+    )
+    _LEADING_CITY_PREFIX_RE = re.compile(
+        r'^(?:苏州市?|常熟市?|昆山市?|太仓市?|张家港市?|无锡市?|姑苏区?|虎丘区?|吴中区?|相城区?|苏州工业园区|工业园区|苏州园区|园区)'
+    )
+    _LEADING_ROAD_PREFIX_RE = re.compile(
+        r'^(?:观前街|平江路|山塘街|十全街|学士街|学士路|景德路|南新路|干将路|人民路|狮山路|淮海街|[\u4e00-\u9fa5]{2,4}(?:路|街|巷|大道))'
+    )
+    _CLAUSE_SPLIT_RE = re.compile(
+        r'[，。！？；、,\.!?;:\n\r\t/｜|～~]+'
+        r'|(?<=[\u4e00-\u9fa5A-Za-z0-9])(?:或者|还是|以及|还有|再去|然后再去|必冲|必打卡|闭眼冲|强烈推荐|强推|推荐去|或|和|跟|与)(?=[\u4e00-\u9fa5A-Za-z0-9])'
+    )
+    _SPATIAL_PREFIX_STRIP_RE = re.compile(
+        r'^.*?(?:路|街|巷|弄|市|桥|门|口|园|苑|村|区|站|场|楼|灯|角|头|底|南|北|东|西|中)'
+        r'(?:口|上|里|边|旁|内|外|南|北|东|西|端|头|底|边上|口上|对面|附近|周边|这边|那边)*'
+        r'(?:的(?:一家|那家|这家|两家|个|家)?|(?<=这边)|(?<=那边)|(?<=对面)|(?<=附近)|(?<=门口))'
+    )
+    _SPATIAL_ANCHOR_BRAND_RE = re.compile(
+        r'(?:路|街|巷|弄|市|桥|门)(?:上|里|边|口|旁|边上|口上|对面)?的([A-Za-z0-9\u4e00-\u9fa5·]{2,10})'
+    )
+    _COPULA_ATTRIB_PREFIX_RE = re.compile(
+        r'^.*?(?:知道是|肯定是|绝对是|好像是|应该是|大概是|八成是|就是|像是|名叫|叫作|叫做|名字叫|'
+        r'评论区(?:也有网友)?说|网友说|有人说|朋友说|博主说|好像|感觉是|觉得是)'
+    )
+    _COPULA_BRAND_RE = re.compile(
+        r'(?:知道是|肯定是|绝对是|好像是|应该是|就是|名叫|叫作|叫做|名字叫|网友说)([A-Za-z0-9\u4e00-\u9fa5·]{2,10})'
+    )
+    _KNOWN_DISH_NOUN_RE = re.compile(
+        r'(?:厚切猪五花|黑猪五花肉|精品五花肉|厚切五花肉|猪五花|五花肉|秘制牛排卷|菠萝牛排|果味牛排|牛排卷|雪花牛肉|安格斯牛肉|'
+        r'牛肋条|牛上脑|厚切牛舌|薄切牛舌|牛舌|护心肉|牛横膈膜|横膈膜|秘制肥牛|口蘑虾滑|虾滑|猪颈肉|松板肉|无骨鸡爪|鸡腿肉|'
+        r'炭烤活鳗|烤活鳗|活鳗鱼|烤鳗鱼|蒲烧鳗鱼|芝士玉米|芝士红薯|芝士年糕|现熬南瓜粥|南瓜粥|海鲜葱饼|泡菜饼|土豆饼|'
+        r'传统冷面|延边冷面|韩式冷面|水冷面|荞麦冷面|冷面|石锅拌饭|拌饭|大酱汤|海带汤|嫩豆腐汤|部队锅|辣炒年糕|'
+        r'松鼠桂鱼|松鼠鳜鱼|响油鳝糊|清炒虾仁|手剥虾仁|蟹粉豆腐|蟹粉小笼|蟹黄面|秃黄油面|枫镇大肉面|焖肉面|爆鱼面|三虾面|'
+        r'哑巴生煎|生煎包|泡泡馄饨|糖醋排骨|红烧肉|东坡肉|白什盘|姑苏白什盘|酱方|母油船鸭|樱桃肉|桂花糖芋艿|桂花糖藕|赤豆糊糖粥|糖粥)'
+    )
+    _DISH_CUE_SPLIT_RE = re.compile(r'[、，,/\s和与及＋+]+')
+    _DISH_CUE_PHRASE_RE = re.compile(
+        r'(?:必点|强推|首推|主推|招牌(?:是|菜)?|最好吃的是|惊艳的是|最爱(?:他家的?)?)[:：]?\s*([A-Za-z0-9\u4e00-\u9fa5、，,+＋/]{2,24})'
+    )
+    _NON_DISH_STOPWORDS = frozenset(
+        {
+            "烤肉", "烧烤", "火锅", "苏帮菜", "本帮菜", "日料", "韩料", "自助", "套餐", "性价比",
+            "服务", "环境", "味道", "口味", "小菜", "蘸料", "生菜", "团购", "代金券", "这家", "他家",
+        }
+    )
+
+    @classmethod
+    def extract_dishes_from_text(cls, text: str) -> tuple[str, ...]:
+        """Extract concrete signature dish names mentioned in Chinese probe notes or diner comments."""
+        if not text:
+            return ()
+        sanitized = re.sub(r'\[[A-Za-z0-9\u4e00-\u9fa5]{1,10}\]', ' ', text)
+        sanitized = re.sub(r'#[^\s#]+', ' ', sanitized)
+        found: list[str] = []
+
+        for m in cls._KNOWN_DISH_NOUN_RE.finditer(sanitized):
+            dish = m.group(0).strip()
+            if dish and dish not in cls._NON_DISH_STOPWORDS and dish not in found:
+                found.append(dish)
+
+        for cue_match in cls._DISH_CUE_PHRASE_RE.finditer(sanitized):
+            chunk = cue_match.group(1).strip()
+            for token in cls._DISH_CUE_SPLIT_RE.split(chunk):
+                tok = re.sub(r'^(?:他家|这家|一份|一个|一盘|店里|的)+', '', token.strip())
+                tok = re.sub(r'(?:真的.*|超.*|巨.*|太.*|很.*|必点.*|绝了.*|好吃.*|不踩雷.*)$', '', tok).strip()
+                if (
+                    2 <= len(tok) <= 9
+                    and tok not in cls._NON_DISH_STOPWORDS
+                    and not cls._is_invalid_shop_name(tok)
+                    and re.search(
+                        r'(?:肉|牛|猪|羊|鸡|鸭|鱼|虾|蟹|蛙|鳗|肠|肚|舌|排|翅|爪|面|饭|粥|汤|饼|糕|腐|菜|卷|锅|包|饺|馄饨|生煎|虾滑|丸|脑|筋)$',
+                        tok,
+                    )
+                ):
+                    if tok not in found:
+                        found.append(tok)
+
+        # Deduplicate substring overlaps (prefer more specific e.g. '厚切五花肉' over '五花肉')
+        pruned: list[str] = []
+        for d in sorted(found, key=len, reverse=True):
+            if not any(d != existing and d in existing for existing in pruned):
+                pruned.append(d)
+        # Preserve original appearance order among surviving specific dishes
+        ordered = [d for d in found if d in pruned]
+        return tuple(ordered[:8])
+
+    @classmethod
+    def is_invalid_shop_name(cls, name: str) -> bool:
+        return cls._is_invalid_shop_name(name)
+
+    @classmethod
+    def extract_shops_from_text(cls, text: str) -> tuple[str, ...]:
+        return cls._extract_shops_from_text(text)
+
+    @classmethod
+    def normalize_extracted_shop_name(cls, name: str) -> str:
+        """Strip leading city/district/road prefixes glued onto brand names in XHS headlines."""
+        cur = name.strip().strip("·-—_ ")
+        for _ in range(2):
+            m_city = cls._LEADING_CITY_PREFIX_RE.match(cur)
+            if m_city:
+                rem = cur[m_city.end() :].strip().strip("·-—_ ")
+                if len(rem) >= 4 and not cls._is_invalid_shop_name(rem):
+                    cur = rem
+            m_road = cls._LEADING_ROAD_PREFIX_RE.match(cur)
+            if m_road:
+                rem = cur[m_road.end() :].strip().strip("·-—_ ")
+                if len(rem) >= 4 and not cls._is_invalid_shop_name(rem):
+                    cur = rem
+        return cur.strip("·-—_ ")
+
+    _ROUTE_OR_DIRECTION_NOISE_RE = re.compile(
+        r'(?:拐到|拐进|拐去|拐弯|导航到|导航去|定位到|经过|路过|穿过|绕到|走到|走过|'
+        r'往前走|往前|往左|往右|往东|往西|往南|往北|左转|右转|直行|直走|过马路|顺着|沿着|'
+        r'哪家|哪儿|哪里|求推荐|同求|求私|求店名|请问|好多人说|没搜到|搜不到|顺带|旅居|^一半)'
+    )
+    _NON_CATERING_VENUE_SUFFIX_RE = re.compile(
+        r'(?:宾馆|旅馆|客栈|民宿|招待所|美术馆|图书馆|展览馆|展馆|纪念馆|体育馆|游泳馆|'
+        r'科技馆|文化馆|档案馆|海洋馆|水族馆|天文馆|规划馆)$'
+    )
+    _PURE_ROAD_OR_STREET_SUFFIX_RE = re.compile(
+        r'(?:横街|直街|老街|古街|大街|大道|高架|胡同|大桥|路|街|巷|弄)$'
+    )
+
+    @classmethod
+    def _is_invalid_shop_name(cls, name: str) -> bool:
+        if not name:
+            return True
+        # Strip standard trailing branch qualifier e.g. '阿健烧烤(月泊湾中逸广场店)' -> '阿健烧烤'
+        # so legitimate merchant branch names containing '广场'/'公园'/'大学'/'地铁站' or >15 chars are not falsely rejected,
+        # while standalone landmarks like '绿宝广场' or '苏州大学' remain unchanged and rejected below.
+        stripped_branch = re.sub(r"[\(（][^\)）]{1,24}[\)）]$", "", name.strip()).strip()
+        if len(stripped_branch) >= 2:
+            name = stripped_branch
+        max_len = 28 if "·" in name else 16
+        if len(name) < 2 or len(name) > max_len:
+            return True
+        if name in cls._GENERIC_SHOP_NAMES:
+            return True
+        if cls._ROUTE_OR_DIRECTION_NOISE_RE.search(name):
+            return True
+        if cls._NON_CATERING_VENUE_SUFFIX_RE.search(name):
+            return True
+        if cls._PURE_ROAD_OR_STREET_SUFFIX_RE.search(name):
+            return True
+        if cls._INVALID_TITLE_PATTERNS.search(name):
+            return True
+        if cls._AGE_OR_SIZE_GENERIC_SHOP_RE.match(name):
+            return True
+        if cls._GENERIC_REGION_CATEGORY_RE.match(name):
+            return True
+        if cls._CONVERSATIONAL_CLAUSE_NOISE_RE.search(name):
+            return True
+        if re.search(r'[\u4e00-\u9fa5]或[\u4e00-\u9fa5]', name):
+            return True
+        # Exclude non-restaurant landmarks, scenic spots, residential compounds, intersections, etc.
+        if re.search(
+            r'(?:教堂|博物馆|广场|公园|海水浴场|世博园|景区|景点|火车站|机场|学校|大学|医院|地铁站|'
+            r'天主教堂|基督教堂|栈桥|八大关|奥帆中心|五四广场|红绿灯)',
+            name,
+        ) or cls._NON_SHOP_LANDMARK_RE.search(name):
+            return True
+        if re.search(r'[吗呢吧啊呀啦哦哈？?！!]$', name):
+            return True
+        if any(kw in name for kw in ("苍蝇馆", "路边摊", "小饭馆", "小饭店", "夫妻店", "大排档")) and not name.endswith(("海鲜大排档",)):
+            if any(kw in name for kw in ("苍蝇馆", "路边摊", "小饭馆", "小饭店", "夫妻店")):
+                return True
+        if name.endswith(("推荐", "攻略", "合集", "夜市", "美食", "探店", "打卡", "避雷", "排雷", "求助")) or name in {
+            "人推荐",
+            "本地人推荐",
+            "大家推荐",
+            "网友推荐",
+        }:
+            return True
+        # Exclude negative opinion, existential, quantifier, or provenance prefixes
+        if re.match(r'^(?:一[口碗份盘个杯串斤两家]|两[碗份盘个杯串斤家]|半[份碗斤])', name):
+            return True
+        if re.match(
+            r'^(?:这个|那个|这家|那家|哪家|是|不是|家|一家|这一家|之前|以前|正经|宝藏|网红|路边|门口|街边|附近|周边|普通|一般|神秘|神仙|某家)+'
+            r'(?:面馆|饭店|餐厅|餐馆|小馆|馆子|老店|烧烤|火锅|烤肉|烧肉|菜馆|生煎|馄饨|汤包|小吃)$',
+            name,
+        ):
+            return True
+        if any(
+            kw in name
+            for kw in (
+                "估计", "都得", "终于", "到了", "歇脚", "不比", "不如", "比不上",
+                "环境", "服务", "性价比", "排队", "放过", "救命", "求求", "有没有",
+            )
+        ):
+            return True
+        if name.startswith((
+            "从不会去", "从不去", "不会去", "千万别去", "别去", "他去过的", "别人去过的", "去过的", "吃过的", "打卡过的",
+            "只有", "没有", "全是", "都是", "其实", "不能算", "不算", "算不上", "上的", "里的", "边的", "口的",
+            "一家", "那家", "这家", "两家", "这个", "那个", "附近", "周边", "路边", "门口", "北门", "南门", "东门", "西门", "但", "求", "难找",
+        )):
+            return True
+        # Exclude descriptive phrases containing possessive '的' + category or quantifier
+        if re.search(r'的(?:一家|那家|这家|饭店|餐厅|店|馆|大排档|小吃|菜馆|酒家|排档|家常菜|美食|私房菜|烧烤|火锅|面馆|老店|王记)', name):
+            return True
+        if "的" in name and not name.endswith(("的店",)):
+            return True
+        if name.startswith(("连岛的", "景区的", "附近的", "周边的", "路边的", "门口的", "街边的", "市区的", "海边的", "青岛的", "连云港的", "苏州的", "虎丘的")):
+            return True
+        # Pure dish category words like 'xxx家常菜' without brand/shop markers
+        if name.endswith(("家常菜", "地方菜", "特色菜")) and len(name) > 6 and not any(kw in name for kw in ("馆", "店", "居", "楼", "庄", "轩", "坊", "记", "屋", "门")):
+            return True
+        return False
+
     @classmethod
     def _extract_shops_from_text(cls, text: str) -> tuple[str, ...]:
         if not text:
             return ()
-        quoted = re.findall(r'[“"「【《]([^“”"」】》]{2,20})[”"」】》]', text)
+        # Strip platform reaction tags such as [黄金薯R], [doge], [赞R] and split on emoji/symbol boundaries
+        sanitized = re.sub(r'\[[A-Za-z0-9\u4e00-\u9fa5]{1,10}\]', ' ', text)
+        sanitized = re.sub(r'[^\u4e00-\u9fa5A-Za-z0-9·\(\)“”"「」【】《》#，。！？；、,\.!?;:\s/｜|～~-]', ' ', sanitized)
+        quoted = re.findall(r'[“"「【《]([^“”"」】》]{2,16})[”"」】》]', sanitized)
+        tags = re.findall(r'#([A-Za-z0-9\u4e00-\u9fa5·]{2,14})(?:\[话题\])?', sanitized)
+
         suffixes = (
-            r"海鲜大排档|大排档|融合菜|海鲜城|海鲜馆|家常菜|酒家|饭店|面馆|面庄|"
-            r"汤包|烧烤|麻辣烫|卷饼|豆腐卷|烤肉|火锅|老店|菜馆|私房菜|餐厅|小吃部|菜庄"
+            r"海鲜大排档|大排档|融合菜|海鲜城|海鲜馆|湘菜馆|川菜馆|粤菜馆|本帮菜馆|苏帮菜馆|家常菜馆|家常菜|"
+            r"烧烤酒馆|酒家|酒楼|饭店|面馆|面庄|汤包馆|汤包|生煎|烧烤|大串|烤串|炸串|肉串|麻辣烫|卷饼|豆腐卷|烤肉|火锅|老店|菜馆|私房菜|"
+            r"餐厅|餐馆|小吃部|菜庄|水饺|馄饨|包子铺|啤酒屋|大院|小院|家宴|排档|居|楼|阁|园|庄|轩|坊|堂|屋|记|馆"
         )
-        pattern = re.compile(rf'([A-Za-z0-9\u4e00-\u9fa5·]{{2,14}}(?:{suffixes})(?:\([A-Za-z0-9\u4e00-\u9fa5]+\))?)')
-        candidates = list(quoted) + pattern.findall(text)
-        results: list[str] = []
+        suffix_pattern = re.compile(
+            rf'([A-Za-z0-9\u4e00-\u9fa5·]{{1,12}}(?:{suffixes})(?:\([A-Za-z0-9\u4e00-\u9fa5]+\))?)'
+            r'(?![区路街巷道市县省镇村站桥门场院里上下内外边旁口端录民])'
+        )
         lead_noise = re.compile(
-            r'^(?:到底是谁在(?:吹捧|推荐|说)|是谁在(?:吹捧|推荐|说)|谁在(?:吹捧|推荐)|'
+            r'^(?:(?:来|去|在|到|坐船|过桥|出来后|过吊桥到)(?:连云港|青岛|北京|上海|广州|深圳|杭州|南京|成都|武汉|长沙|西安|重庆|大连|厦门|三亚|昆明|苏州|虎丘|山塘街|阊门口|天津|郑州)?|'
+            r'到底是谁在(?:吹捧|推荐|说)|是谁在(?:吹捧|推荐|说)|谁在(?:吹捧|推荐)|'
+            r'我(?:们)?(?:都)?(?:在)?|大家(?:都)?(?:在)?|很多(?:人)?(?:在)?|网友(?:都)?(?:在)?|博主(?:都)?(?:在)?|有人|他们|他|她|别人|'
             r'千万(?:别去|不要去|不要|别)|吹捧|避雷|吐槽|踩雷|拔草|种草|听说|到底|'
-            r'去|在|吃|到|推荐|打卡|这家|那家|去吃|尝尝|本地|一家|寻找|发现|探店)+'
+            r'从不会去|从不去|不会去|别去|千万别去|他去过的|别人去过的|去过的|吃过的|打卡过的|刷到几次|刷到过|之前看见一家|看见一家|'
+            r'从来不在|不在|只有|没有|全是|都是|其实不能算|不能算|不算|算不上|'
+            r'什么|怎么|哪家|哪个|附近能有|附近有|周边有|周围有|'
+            r'求本地人推荐|本地人(?:吃的|推荐的|私藏的|常去的|推荐)|网友推荐|大家推荐|'
+            r'难找|但|真|假|超好吃的?|最好吃的?|一定要去吃|'
+            r'然后外卖点过一个|外卖点过一个|外卖可以吃|'
+            r'求|去|在|吃|到|推荐|力荐|安利|首推|主推|打卡|必冲|闭眼冲|强推|冲|这家|那家|两家|一家|这个|那个|去吃|尝尝|本地|寻找|发现|探店|'
+            r'经常去|常去|老去|爱去|吃饭到|干饭到|跑到|走到|来到|去到|饭到|'
+            r'私藏|土著|超全|必吃|不吃|必后悔|吃了必后悔|'
+            r'这边的|那边的|这边|那边|门口|路边摊|还有|以及|包括|比如|或者|还是|或|和|跟|与)+'
         )
-        generic = {
-            "海鲜大排档", "特色小吃", "火锅店", "烧烤店", "融合菜餐厅", "家常菜馆", "本地老店",
-            "连岛的饭店", "景区的饭店", "附近的饭店", "周边的饭店", "路边的饭店", "门口的饭店",
-            "市区的饭店", "海边的饭店", "当地的饭店", "连岛海鲜", "景区海鲜", "大众点评", "小红书",
-        }
-        for cand in candidates:
-            cleaned = lead_noise.sub('', cand.strip()).strip()
-            if len(cleaned) < 3 or cleaned in generic:
-                continue
-            # Exclude descriptive phrases containing possessive '的' + category (e.g., 连岛的饭店, 附近的小吃)
-            if re.search(r'的(?:饭店|餐厅|店|馆|大排档|小吃|菜馆|酒家|排档)', cleaned):
-                continue
-            if cleaned.startswith(("连岛的", "景区的", "附近的", "周边的", "路边的", "门口的", "街边的", "市区的", "海边的")):
+        trail_noise = re.compile(
+            r'(?:是朋友.*|味道.*|看着.*|道道.*|自己搜.*|你就吃.*|就在.*|开在.*|测评.*|合集.*|探店.*|很?不错.*|真不错.*|挺?好吃.*|超好吃.*|还可以.*|还行.*)$'
+        )
+
+        explicit_quoted_shop_re = re.compile(
+            r'(?:店名(?:叫|是)?|名叫|叫做|叫作|推荐|强推|安利|去吃|常去|爱吃|打卡)\s*[“"「【《]([^“”"」】》]{2,10})[”"」】》]'
+        )
+        valid_quoted = [
+            q.strip()
+            for q in quoted
+            if len(q.strip()) <= 10 and suffix_pattern.search(q.strip())
+        ]
+        for eq in explicit_quoted_shop_re.findall(sanitized):
+            eq_s = eq.strip()
+            if 2 <= len(eq_s) <= 10 and eq_s not in valid_quoted:
+                valid_quoted.append(eq_s)
+        valid_tags = [t for t in tags if suffix_pattern.search(t)]
+        raw_candidates: list[str] = valid_quoted + valid_tags
+        # Split into atomic clauses before matching suffixes so conjunctions/locations never glue two clauses together
+        for clause in cls._CLAUSE_SPLIT_RE.split(sanitized):
+            for sub in re.split(r'\s+', clause.strip()):
+                sub = sub.strip()
+                if len(sub) < 2:
+                    continue
+                # Extract explicit road/bridge/street anchored brand names (e.g. "南新路上的稻山村小欢喜" -> "稻山村小欢喜")
+                for anchored in cls._SPATIAL_ANCHOR_BRAND_RE.findall(sub):
+                    anchored_clean = trail_noise.sub('', anchored).strip()
+                    if anchored_clean:
+                        raw_candidates.append(anchored_clean)
+                for cop_brand in cls._COPULA_BRAND_RE.findall(sub):
+                    cop_clean = trail_noise.sub('', cop_brand).strip()
+                    if cop_clean:
+                        raw_candidates.append(cop_clean)
+                stripped_sub = cls._SPATIAL_PREFIX_STRIP_RE.sub('', sub).strip()
+                stripped_sub = cls._COPULA_ATTRIB_PREFIX_RE.sub('', stripped_sub).strip()
+                target_sub = stripped_sub if len(stripped_sub) >= 2 else sub
+                raw_candidates.extend(suffix_pattern.findall(target_sub))
+
+        results: list[str] = []
+        for cand in raw_candidates:
+            cleaned = cand.strip()
+            cleaned = cls._SPATIAL_PREFIX_STRIP_RE.sub('', cleaned).strip()
+            cleaned = cls._COPULA_ATTRIB_PREFIX_RE.sub('', cleaned).strip()
+            cleaned = re.sub(r'^[哈嘿呵哇噢啊呀啦嗯唔哦诶哟]+', '', cleaned).strip()
+            cleaned = lead_noise.sub('', cleaned).strip()
+            cleaned = re.sub(r'^[哈嘿呵哇噢啊呀啦嗯唔哦诶哟]+', '', cleaned).strip()
+            cleaned = trail_noise.sub('', cleaned).strip()
+            cleaned = cls.normalize_extracted_shop_name(cleaned)
+            if cleaned == "老店" or cls._is_invalid_shop_name(cleaned):
                 continue
             if cleaned not in results:
                 results.append(cleaned)
-        return tuple(results[:10])
+        # Prune 2-char fragment stubs when a longer shop name from the same text starts with it (e.g. '小圆' vs '小圆楼')
+        deduped = [
+            r for r in results
+            if not (len(r) <= 2 and any(other != r and other.startswith(r) for other in results))
+        ]
+        return tuple(deduped[:10])
 
     @staticmethod
     def _schema_arguments(
@@ -2928,7 +3512,7 @@ class FoodAdaptivePack:
             "places.search": _DIANPING_SEARCH_ARGUMENTS,
             "places.detail": _DIANPING_DETAIL_ARGUMENTS,
             "reviews.search": _DIANPING_REVIEWS_ARGUMENTS,
-            "notes.detail": frozenset({"note_id", "max_comments", "include_comments"}),
+            "notes.detail": frozenset({"note_id", "max_comments", "include_comments", "include_replies"}),
         }
         allowed = allowed_by_capability.get(capability, frozenset())
         return {
@@ -3173,6 +3757,17 @@ class FoodAdaptivePack:
         if previous is None:
             entities[entity_id] = dict(entity)
             return
+        if entity.get("rejected") or entity.get("status") == "rejected":
+            previous["candidate"] = False
+            previous["status"] = "rejected"
+            previous["rejected"] = True
+            if entity.get("rejection_reason"):
+                previous["rejection_reason"] = entity["rejection_reason"]
+            return
+        if previous.get("rejected") or previous.get("status") == "rejected":
+            previous["candidate"] = False
+            previous["status"] = "rejected"
+            return
         for key, value in entity.items():
             if isinstance(value, (list, tuple)):
                 existing = previous.get(key)
@@ -3199,6 +3794,12 @@ class FoodAdaptivePack:
                 # non-candidate merely because the profile projection carries
                 # ``candidate=False``.
                 previous[key] = bool(previous.get(key)) or bool(value)
+            elif (
+                key in {"structured_fields", "provider_refs"}
+                and isinstance(previous.get(key), Mapping)
+                and isinstance(value, Mapping)
+            ):
+                previous[key] = FoodAdaptivePack.merge_mapping(previous[key], value)
             elif value not in (None, "", {}, []):
                 previous[key] = value
 

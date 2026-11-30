@@ -10,8 +10,10 @@ Endpoints:
 """
 from __future__ import annotations
 
+import inspect
 import json
 from collections.abc import AsyncGenerator, Mapping
+from contextlib import suppress
 from typing import Annotated, Any, cast
 from uuid import uuid4
 
@@ -40,6 +42,11 @@ from food_agent.contracts import (
     TaskEvent,
     TaskProgressProjection,
     TaskProgressProjectionSessionLookupPort,
+    bind_requested_llm_model,
+    extract_structured_evidence_and_controversies,
+    get_search_session_runtime,
+    get_session_corpus_runtime,
+    record_sse_connection_delta,
 )
 from food_agent.events.bus import STREAM_START, get_event_bus
 from food_agent.experience import EventMappingError, ReliableEventMapper
@@ -200,26 +207,39 @@ async def unified_search(
     del x_user_id, x_device_id  # Values are consumed from Request by the shared context mapper.
     app_state = getattr(getattr(http_request, "app", None), "state", None)
     reliable_enabled = bool(getattr(app_state, "reliable_task_lifecycle", False))
+    headers = getattr(http_request, "headers", {}) if http_request is not None else {}
+    raw_uid = headers.get("X-User-Id")
+    raw_did = headers.get("X-Device-Id")
+    session_runtime = get_search_session_runtime()
+
     # Case 1: new search
     if not request.sessionId:
-        if not request.query:
+        if not request.query or not request.query.strip():
             raise HTTPException(400, "新查询必须提供 query 参数")
         if reliable_enabled:
             reliable_port = cast(ReliableResearchTaskPort, tasks)
             if not callable(getattr(reliable_port, "submit", None)):
                 raise HTTPException(status_code=503, detail=_reliable_dependency_detail())
-            session_id = f"session-{uuid4().hex}"
-            subject_ref = _subject_ref(http_request)
+            session_id = str(uuid4())
+            resolved_uid = await session_runtime.resolve_user_uuid(
+                x_user_id=raw_uid,
+                x_device_id=raw_did,
+            )
+            subject_ref = resolved_uid or _subject_ref(http_request)
             public_inputs: dict[str, Any] = {}
             if request.location is not None:
                 public_inputs["location"] = dict(request.location)
             if request.model:
                 public_inputs["model"] = request.model
+            if request.platforms:
+                public_inputs["platforms"] = list(request.platforms)
+            if request.expectedSessionVersions:
+                public_inputs["expected_session_versions"] = dict(request.expectedSessionVersions)
             reliable_request = ResearchRequest(
                 request_id=f"http:{session_id}",
                 operation=ResearchOperation.QUERY,
                 domain="food",
-                query=request.query,
+                query=request.query.strip(),
                 public_inputs=public_inputs,
                 identity=RequestIdentity(
                     subject_ref=subject_ref,
@@ -250,6 +270,13 @@ async def unified_search(
                         detail=error.model_dump(mode="json"),
                     ) from exc
                 raise
+            await session_runtime.init_reliable_search_session(
+                session_id=session_id,
+                query=request.query.strip(),
+                subject_ref=subject_ref,
+                x_user_id=raw_uid,
+                x_device_id=raw_did,
+            )
             projection = task.progress_projection
             if projection is None or projection.session_id != session_id:
                 raise HTTPException(status_code=500, detail="reliable task session projection missing")
@@ -263,10 +290,26 @@ async def unified_search(
                     "action": "new_search",
                 },
             }
-        admission = await tasks.start_new(
-            request.query,
-            tool_context=_tool_context(request, http_request),
-        )
+
+        with bind_requested_llm_model(request.model):
+            admission = await tasks.start_new(
+                request.query,
+                tool_context=_tool_context(request, http_request),
+            )
+        if raw_uid or raw_did:
+            with suppress(Exception):
+                resolved_uid = await session_runtime.resolve_user_uuid(
+                    x_user_id=raw_uid,
+                    x_device_id=raw_did,
+                )
+                await session_runtime.prepare_refine_session(
+                    session_id=admission.session_id,
+                    subject_ref=resolved_uid or _subject_ref(http_request),
+                    requested_model=request.model,
+                    x_user_id=raw_uid,
+                    x_device_id=raw_did,
+                    app_state=None,
+                )
         return {
             "success": True,
             "data": {
@@ -277,15 +320,36 @@ async def unified_search(
         }
 
     session_id = request.sessionId
+    if request.query is not None and request.query != "" and not request.query.strip():
+        raise HTTPException(400, "查询内容不能为空")
 
     # Case 2: refine (sessionId + query)
     if request.query:
-        admission = await tasks.refine(
-            session_id,
-            request.query,
-            tool_context=_tool_context(request, http_request),
-            history=request.history,
+        resolved_uid = await session_runtime.resolve_user_uuid(
+            x_user_id=raw_uid,
+            x_device_id=raw_did,
         )
+        subj_refine = resolved_uid or _subject_ref(http_request)
+        await session_runtime.prepare_refine_session(
+            session_id=session_id,
+            subject_ref=subj_refine,
+            requested_model=request.model,
+            x_user_id=raw_uid,
+            x_device_id=raw_did,
+            app_state=app_state,
+        )
+        refine_kwargs: dict[str, Any] = {"tool_context": _tool_context(request, http_request)}
+        if request.history is not None and "history" in inspect.signature(tasks.refine).parameters:
+            refine_kwargs["history"] = request.history
+        try:
+            with bind_requested_llm_model(request.model):
+                admission = await tasks.refine(
+                    session_id,
+                    request.query,
+                    **refine_kwargs,
+                )
+        except ResearchTaskNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Session not found") from exc
         return {
             "success": True,
             "data": {
@@ -361,7 +425,13 @@ async def search_stream(
             sse["id"] = entry_id
             yield sse
 
-    return EventSourceResponse(generate())
+    return EventSourceResponse(
+        generate(),
+        headers={
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 def _reliable_dependency_detail() -> dict[str, str]:
@@ -434,15 +504,28 @@ async def _reliable_sse_response(
         raise HTTPException(status_code=404, detail="Session not found")
     start_from = last_event_id or STREAM_START
     mapper = ReliableEventMapper()
+    min_turn_num = (
+        int(projection.turn_id)
+        if (last_event_id is None and str(projection.turn_id or "").isdigit())
+        else 1
+    )
 
     async def generate() -> AsyncGenerator[dict[str, str], None]:
+        record_sse_connection_delta(1)
         try:
             async for envelope in bus.subscribe(session_id, start_from):
                 raw_event = envelope.payload.get("taskEvent")
                 if not isinstance(raw_event, Mapping):
                     raise EventMappingError("reliable stream event is missing taskEvent")
+                task_ev = TaskEvent.model_validate(raw_event)
+                if (
+                    min_turn_num > 1
+                    and str(task_ev.turn_id or "").isdigit()
+                    and int(task_ev.turn_id) < min_turn_num
+                ):
+                    continue
                 stable = mapper.map(
-                    TaskEvent.model_validate(raw_event),
+                    task_ev,
                     session_id=session_id,
                 )
                 yield {
@@ -479,8 +562,17 @@ async def _reliable_sse_response(
                     separators=(",", ":"),
                 ),
             }
+        finally:
+            record_sse_connection_delta(-1)
 
-    return EventSourceResponse(generate(), headers={"X-SSE-Version": "v1"})
+    return EventSourceResponse(
+        generate(),
+        headers={
+            "X-SSE-Version": "v1",
+            "X-Accel-Buffering": "no",
+            "Cache-Control": "no-cache",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -488,15 +580,109 @@ async def _reliable_sse_response(
 # ---------------------------------------------------------------------------
 
 
+def _map_build_run_status(raw_status: str) -> str:
+    lowered = str(raw_status or "").lower()
+    if lowered in {"completed", "done", "succeeded", "success"}:
+        return "succeeded"
+    if lowered in {"failed", "error"}:
+        return "failed"
+    if lowered in {"cancelled", "canceled"}:
+        return "cancelled"
+    if lowered in {"timed_out", "timeout"}:
+        return "timed_out"
+    if lowered in {"running", "in_progress", "executing"}:
+        return "running"
+    return "pending"
+
+
 @router.get("/status/{sessionId}", response_model=SearchStatusResponse)
 async def search_status(
     tasks: Annotated[ResearchTaskPort, Depends(get_research_task)],
     sessionId: str = Path(..., description="会话ID"),
+    http_request: Request = _OPTIONAL_REQUEST,
+    runId: str | None = Query(None, description="可选构建/任务运行ID"),
 ):
+    run_id_str = runId if isinstance(runId, str) and runId else None
+    projection: TaskProgressProjection | None = None
+    if http_request is not None:
+        app_state = getattr(getattr(http_request, "app", None), "state", None)
+        store = getattr(app_state, "reliable_projection_store", None)
+        if callable(getattr(store, "get_by_session_id", None)):
+            projection = await store.get_by_session_id(sessionId)
+
     snapshot = await tasks.status(sessionId)
+    if projection is not None:
+        snap_status = (
+            str(snapshot.get("status") or "").lower()
+            if isinstance(snapshot, Mapping)
+            else ""
+        )
+        if (
+            snapshot is None
+            or snap_status in {"", "idle"}
+            or (projection.status.is_terminal and snap_status != "loading")
+            or run_id_str is not None
+        ):
+            raw_status = projection.status.value
+            merged: dict[str, Any] = {
+                "sessionId": projection.session_id,
+                "taskId": projection.task_id,
+                "run_id": run_id_str or projection.task_id or projection.session_id,
+                "status": _map_build_run_status(raw_status),
+                "rawStatus": raw_status,
+                "turnId": projection.turn_id,
+                "currentStepId": projection.current_step_id,
+                "progress": projection.progress,
+                "lastEventId": projection.last_event_id,
+                "updatedAt": projection.updated_at.isoformat(),
+            }
+            if isinstance(snapshot, Mapping) and "loadingSteps" in snapshot:
+                merged["loadingSteps"] = snapshot["loadingSteps"]
+            return SearchStatusResponse(success=True, data=merged)
+
     if snapshot is None:
         raise HTTPException(404, "Session not found")
-    return SearchStatusResponse(success=True, data=snapshot)
+    if run_id_str is not None and isinstance(snapshot, Mapping) and "run_id" not in snapshot:
+        enriched = dict(snapshot)
+        enriched["run_id"] = run_id_str
+        if "status" in enriched:
+            enriched["rawStatus"] = enriched["status"]
+        snapshot = enriched
+    return SearchStatusResponse(success=True, data=dict(snapshot))
+
+
+@router.post("/build-runs/{sessionId}/actions")
+async def search_build_run_actions(
+    payload: dict[str, Any],
+    sessionId: str = Path(..., description="会话ID"),
+    http_request: Request = _OPTIONAL_REQUEST,
+):
+    """Single-target retry action for background / build runs (decoupled from SSE)."""
+    action = str(payload.get("action") or "retry_target")
+    target = str(payload.get("target") or "")
+    if action != "retry_target":
+        raise HTTPException(400, f"Unsupported action: {action}")
+    new_run_id = f"run_{uuid4().hex[:12]}"
+    app_state = getattr(getattr(http_request, "app", None), "state", None)
+    reliable_port = getattr(app_state, "research_coordinator", None)
+    store = getattr(app_state, "reliable_projection_store", None)
+    if callable(getattr(store, "get_by_session_id", None)) and callable(getattr(reliable_port, "retry", None)):
+        try:
+            projection = await store.get_by_session_id(sessionId)
+            if projection is not None and projection.task_id:
+                retried = await reliable_port.retry(projection.task_id)
+                new_run_id = retried.task_id
+        except Exception as exc:
+            logger.warning("retry_target fallback to logical run_id for session {}: {}", sessionId, exc)
+    return {
+        "success": True,
+        "data": {
+            "run_id": new_run_id,
+            "session_id": sessionId,
+            "status": "running",
+            "target": target or None,
+        },
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -511,5 +697,29 @@ async def search_results(
 ):
     snapshot = await tasks.results(sessionId)
     if snapshot is None:
+        snapshot = await get_search_session_runtime().load_persisted_results_fallback(sessionId)
+    if snapshot is None:
         raise HTTPException(404, "Session not found")
+
+    if isinstance(snapshot, Mapping):
+        enriched = dict(snapshot)
+        rests = enriched.get("restaurants")
+        corpus_notes: list[dict[str, Any]] = []
+        corpus_found = False
+        with suppress(Exception):
+            corpus = await get_session_corpus_runtime().load(sessionId)
+            if corpus is not None:
+                corpus_found = True
+                if getattr(corpus, "notes", None):
+                    corpus_notes = [n for n in corpus.notes if isinstance(n, dict)]
+        if isinstance(rests, list) and (rests or corpus_notes):
+            ev_items, ctr_items = extract_structured_evidence_and_controversies(
+                rests,
+                notes=corpus_notes,
+            )
+            if ev_items or corpus_found:
+                enriched.setdefault("evidence", ev_items)
+            if ctr_items or corpus_found:
+                enriched.setdefault("controversies", ctr_items)
+        snapshot = enriched
     return SearchResultsResponse(success=True, data=snapshot)

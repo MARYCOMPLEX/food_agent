@@ -116,9 +116,12 @@ output/
 exports/
 downloads/
 *.csv
+*.rdb
+dump.rdb
 *.json
 !.env.example
 !package.json
+!frontend/package.json
 !frontend/package-lock.json
 !frontend/tsconfig*.json
 !frontend/src/lib/
@@ -154,7 +157,10 @@ bug-records/
 *.tex
 *.db
 
-# Public backend integration contract
+# Public backend integration contract & release docs
+!README.md
+!CHANGELOG.md
+!src/**/README.md
 !docs/
 docs/*
 !docs/backend-api.md
@@ -166,3 +172,6 @@ docs/*
 # OpenSpec project artifacts and Codex skills
 !openspec/**/*.md
 !.agents/skills/openspec-*/SKILL.md
+
+# Local binaries
+bin/

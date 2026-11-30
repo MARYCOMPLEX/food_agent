@@ -568,6 +568,33 @@ from .tool_catalog import (
     normalize_agent_tool_output_schema,
     validate_agent_tool_schema_value,
 )
+from .runtime_ports import (
+    PlatformOpsPort,
+    SearchSessionRuntimePort,
+    SessionCorpusRuntimePort,
+    USER_MEMORY_CAPABILITIES,
+    UserMemoryRuntimePort,
+    build_user_memory_tool_descriptors,
+    canonical_subject_id,
+    clear_platform_challenge,
+    create_conversational_llm,
+    extract_structured_evidence_and_controversies,
+    get_platform_challenge_url,
+    get_platform_ops_port,
+    get_search_session_runtime,
+    get_session_corpus_runtime,
+    get_user_memory_runtime,
+    is_platform_challenge_active,
+    note_platform_challenge,
+    record_runtime_metric_event,
+    record_sse_connection_delta,
+    register_conversational_llm_factory,
+    register_platform_ops_port,
+    register_search_session_runtime,
+    register_session_corpus_runtime,
+    register_telemetry_hooks,
+    register_user_memory_runtime,
+)
 
 __all__ = [
     "Action",
@@ -1079,4 +1106,56 @@ __all__ = [
     "TerminationViewV1",
     "USER_RESEARCH_PROJECTION_SCHEMA_VERSION",
     "UserResearchProjectionV1",
+    "bind_requested_llm_model",
+    "get_requested_llm_model",
+    "PlatformOpsPort",
+    "SearchSessionRuntimePort",
+    "SessionCorpusRuntimePort",
+    "USER_MEMORY_CAPABILITIES",
+    "UserMemoryRuntimePort",
+    "build_user_memory_tool_descriptors",
+    "canonical_subject_id",
+    "clear_platform_challenge",
+    "create_conversational_llm",
+    "extract_structured_evidence_and_controversies",
+    "get_platform_ops_port",
+    "get_search_session_runtime",
+    "get_session_corpus_runtime",
+    "get_user_memory_runtime",
+    "is_platform_challenge_active",
+    "get_platform_challenge_url",
+    "note_platform_challenge",
+    "record_runtime_metric_event",
+    "record_sse_connection_delta",
+    "register_conversational_llm_factory",
+    "register_platform_ops_port",
+    "register_search_session_runtime",
+    "register_session_corpus_runtime",
+    "register_telemetry_hooks",
+    "register_user_memory_runtime",
 ]
+
+from contextlib import contextmanager as _contextmanager
+from contextvars import ContextVar as _ContextVar
+from typing import Iterator as _Iterator
+
+_REQUESTED_LLM_MODEL_VAR: _ContextVar[str | None] = _ContextVar(
+    "food_agent_requested_llm_model",
+    default=None,
+)
+
+
+def get_requested_llm_model() -> str | None:
+    """Return the per-turn requested model name/id bound in the async context."""
+    return _REQUESTED_LLM_MODEL_VAR.get()
+
+
+@_contextmanager
+def bind_requested_llm_model(model_name: str | None) -> _Iterator[None]:
+    """Bind a per-turn user-selected model ID/name across async calls."""
+    cleaned = model_name.strip() if isinstance(model_name, str) and model_name.strip() else None
+    token = _REQUESTED_LLM_MODEL_VAR.set(cleaned)
+    try:
+        yield
+    finally:
+        _REQUESTED_LLM_MODEL_VAR.reset(token)

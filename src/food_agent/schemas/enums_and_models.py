@@ -130,6 +130,8 @@ class ConversationContext:
     last_notes: list[dict[str, Any]] = field(default_factory=list)
     target_city: str = ""
     last_summary: str = ""
+    session_id: str = ""
+    subject_key: str = ""
 
     def add_user_message(self, content: str) -> None:
         self.conversation_history.append({"role": "user", "content": content})

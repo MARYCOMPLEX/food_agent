@@ -7,7 +7,7 @@ from datetime import datetime
 from hashlib import sha256
 from typing import Any, cast
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from food_agent.contracts import (
@@ -500,6 +500,158 @@ class SQLAlchemyMemoryRepository(MemoryRepositoryPort):
             await unit.session_for_adapter().execute(statement)
             await unit.commit()
         return outbox_id
+
+    async def find_active_record_by_key(
+        self,
+        scope: MemoryIsolationKey,
+        memory_key: str,
+    ) -> MemoryRecord | None:
+        """Fetch the latest active MemoryRecord for a given scope and key."""
+        statement = (
+            select(memory_records.c.payload)
+            .where(
+                *(_scope_clause(scope)),
+                memory_records.c.memory_key == memory_key,
+                memory_records.c.status == MemoryStatus.ACTIVE.value,
+            )
+            .order_by(memory_records.c.updated_at.desc())
+            .limit(1)
+        )
+        async with self._unit_of_work_factory() as unit:
+            result = await unit.session_for_adapter().execute(statement)
+            row = result.mappings().first()
+        if row is None:
+            return None
+        return MemoryRecord.model_validate(row["payload"])
+
+    async def refresh_active_record(
+        self,
+        record: MemoryRecord,
+        *,
+        outbox_event: MemoryOutboxEvent | None = None,
+    ) -> str:
+        """Refresh an existing active record in-place without self-superseding."""
+        scope = isolation_key_for(record)
+        payload = record.model_dump(mode="json", by_alias=True)
+        stmt = (
+            update(memory_records)
+            .where(
+                memory_records.c.record_id == record.record_id,
+                *(_scope_clause(scope)),
+                memory_records.c.status == MemoryStatus.ACTIVE.value,
+            )
+            .values(
+                confidence=record.confidence,
+                source_event_ids=list(record.source_event_ids),
+                expires_at=record.expires_at,
+                updated_at=record.updated_at,
+                payload=payload,
+            )
+        )
+        async with self._unit_of_work_factory() as unit:
+            session = cast(Any, unit.session_for_adapter())
+            await session.execute(stmt)
+            if outbox_event is not None:
+                await session.execute(_outbox_statement(outbox_event))
+            await unit.commit()
+        return record.record_id
+
+    async def replace_active_record(
+        self,
+        *,
+        scope: MemoryIsolationKey,
+        previous_record_id: str,
+        replacement: MemoryRecord,
+        outbox_event: MemoryOutboxEvent,
+    ) -> str:
+        """Supersede previous_record_id and insert a distinct replacement atomically."""
+        if not previous_record_id or replacement.record_id == previous_record_id:
+            raise ValueError("replacement record_id must differ from previous_record_id")
+        if replacement.supersedes_record_id != previous_record_id:
+            raise ValueError("replacement must reference previous_record_id")
+        _require_scope(scope, isolation_key_for(replacement))
+        async with self._unit_of_work_factory() as unit:
+            session = cast(Any, unit.session_for_adapter())
+            await session.execute(
+                update(memory_records)
+                .where(
+                    memory_records.c.record_id == previous_record_id,
+                    *(_scope_clause(scope)),
+                    memory_records.c.status == MemoryStatus.ACTIVE.value,
+                )
+                .values(status=MemoryStatus.SUPERSEDED.value, updated_at=replacement.updated_at)
+            )
+            await session.execute(_record_statement(replacement))
+            await session.execute(_outbox_statement(outbox_event))
+            await unit.commit()
+        return outbox_event.outbox_id
+
+    async def tombstone_inferred_records_for_favorite(
+        self,
+        *,
+        scope: MemoryIsolationKey,
+        restaurant_id: str,
+        shop_name: str,
+        category: str,
+        now: datetime,
+    ) -> tuple[str, ...]:
+        """Revoke active inferred favorite affinity records matching the unfavorited restaurant."""
+        statement = select(memory_records.c.record_id, memory_records.c.payload).where(
+            *(_scope_clause(scope)),
+            memory_records.c.layer == MemoryLayer.INFERRED.value,
+            memory_records.c.status == MemoryStatus.ACTIVE.value,
+        )
+        matched_ids: list[str] = []
+        updated_payloads: dict[str, dict[str, Any]] = {}
+        async with self._unit_of_work_factory() as unit:
+            session = cast(Any, unit.session_for_adapter())
+            rows = (await session.execute(statement)).mappings().all()
+            for row in rows:
+                rid = str(row["record_id"])
+                payload = dict(row["payload"]) if isinstance(row["payload"], Mapping) else {}
+                mkey = str(payload.get("key") or "")
+                if not mkey.startswith("inferred:fav_cuisine:"):
+                    continue
+                val = payload.get("value") if isinstance(payload.get("value"), Mapping) else {}
+                rec_shop = str(val.get("shopName") or "").strip()
+                src_ids = " ".join(str(x) for x in (payload.get("sourceEventIds") or ()))
+                is_match = False
+                if restaurant_id and restaurant_id[:16] in src_ids:
+                    is_match = True
+                elif shop_name and rec_shop and rec_shop == shop_name:
+                    is_match = True
+                elif not rec_shop and category and mkey == f"inferred:fav_cuisine:{category}":
+                    is_match = True
+                elif shop_name and mkey == f"inferred:fav_cuisine:{shop_name}":
+                    is_match = True
+                if is_match:
+                    matched_ids.append(rid)
+                    payload["status"] = MemoryStatus.TOMBSTONED.value
+                    payload["updatedAt"] = now.isoformat()
+                    updated_payloads[rid] = payload
+            for rid in matched_ids:
+                await session.execute(
+                    update(memory_records)
+                    .where(memory_records.c.record_id == rid)
+                    .values(
+                        status=MemoryStatus.TOMBSTONED.value,
+                        updated_at=now,
+                        payload=updated_payloads[rid],
+                    )
+                )
+            if matched_ids:
+                await unit.commit()
+        return tuple(matched_ids)
+
+    async def next_preference_snapshot_version(self, scope: MemoryIsolationKey) -> int:
+        """Compute the next monotonic preference snapshot version for scope."""
+        vals = _scope_values(scope)
+        stmt = select(func.max(preference_snapshots.c.snapshot_version)).where(
+            *(preference_snapshots.c[col] == val for col, val in vals.items())
+        )
+        async with self._unit_of_work_factory() as unit:
+            max_ver = (await unit.session_for_adapter().execute(stmt)).scalar_one_or_none()
+        return int(max_ver or 0) + 1
 
 
 def _scope_values(scope: MemoryIsolationKey) -> dict[str, str | None]:

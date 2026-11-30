@@ -134,7 +134,10 @@ def test_reliable_new_search_uses_independent_session_and_task_identity() -> Non
     assert response.status_code == 200
     payload = response.json()
     assert payload["success"] is True
-    assert payload["data"]["sessionId"].startswith("session-")
+    from uuid import UUID
+
+    UUID(payload["data"]["sessionId"])
+    assert payload["data"]["sessionId"] != "task-http-1"
     assert payload["data"] == {
         "sessionId": payload["data"]["sessionId"],
         "taskId": "task-http-1",

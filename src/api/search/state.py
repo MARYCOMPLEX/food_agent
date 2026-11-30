@@ -57,8 +57,14 @@ def configure_orchestrator_factory(factory: OrchestratorFactory) -> None:
 def get_orchestrator(session_id: str) -> XHSFoodOrchestrator:
     cached = _orchestrators.get(session_id)
     if cached is not None:
+        ctx = getattr(cached, "context", None)
+        if ctx is not None:
+            ctx.session_id = session_id
         return cached
     orch = _orchestrator_factory()
+    ctx = getattr(orch, "context", None)
+    if ctx is not None:
+        ctx.session_id = session_id
     _orchestrators[session_id] = orch
     return orch
 
@@ -126,6 +132,7 @@ class _RedisStateStore:
 
 
 _state_store: _StateStore | None = None
+_state_store_loop: object | None = None
 
 
 async def _build_store() -> _StateStore:
@@ -144,9 +151,13 @@ async def _build_store() -> _StateStore:
 
 
 async def get_state_store() -> _StateStore:
-    global _state_store
-    if _state_store is None:
+    import asyncio
+
+    global _state_store, _state_store_loop
+    current_loop = asyncio.get_running_loop()
+    if _state_store is None or (_state_store_loop is not None and _state_store_loop is not current_loop and isinstance(_state_store, _RedisStateStore)):
         _state_store = await _build_store()
+        _state_store_loop = current_loop
     return _state_store
 
 

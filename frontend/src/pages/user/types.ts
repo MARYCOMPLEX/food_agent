@@ -71,7 +71,7 @@ export interface SharedWorkbenchProps {
   setSelectedModel: (m: string) => void
   modelOptions: ModelOption[]
   mcpServices: any[]
-  onRefreshConnectors?: () => void
+  onRefreshConnectors?: (verify?: boolean) => void | Promise<void>
 
   // Compare & Favorites
   compareList: any[]

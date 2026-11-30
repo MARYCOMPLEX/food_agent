@@ -263,7 +263,7 @@ export function ModelGovernancePage() {
       title: '模型与显示名称',
       key: 'model_info',
       render: (_: any, record: LLMModelRecord) => (
-        <Space direction="vertical" size={2}>
+        <Space orientation="vertical" size={2}>
           <Space>
             <Typography.Text strong>{record.display_name}</Typography.Text>
             {record.is_default && (
@@ -314,7 +314,7 @@ export function ModelGovernancePage() {
       title: '推理超参',
       key: 'params',
       render: (_: any, record: LLMModelRecord) => (
-        <Space direction="vertical" size={1} style={{ fontSize: 12 }}>
+        <Space orientation="vertical" size={1} style={{ fontSize: 12 }}>
           <span>
             Temp: <strong>{record.temperature}</strong> | MaxTokens: <strong>{record.max_tokens}</strong>
           </span>
@@ -423,7 +423,7 @@ export function ModelGovernancePage() {
   ]
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
         <div>
@@ -447,7 +447,7 @@ export function ModelGovernancePage() {
       </div>
 
       <Alert
-        message="配置热重载与密钥安全说明"
+        title="配置热重载与密钥安全说明"
         description="所有模型配置持久化保存在后端数据库（llm_models）。修改或切换默认模型后，后端 LLM 实例缓存将即刻自动失效并热重载；前台对话界面将实时从 /v1/chat/models 获取最新可选项。"
         type="info"
         showIcon
@@ -482,9 +482,10 @@ export function ModelGovernancePage() {
           </Typography.Text>
         ) : (
           <Timeline
-            items={auditLog.map((log) => ({
+            items={auditLog.map((log, idx) => ({
+              key: idx,
               color: 'blue',
-              children: (
+              content: (
                 <Typography.Text code style={{ fontSize: 12 }}>
                   {log}
                 </Typography.Text>
@@ -752,14 +753,14 @@ export function ModelGovernancePage() {
                 <Alert
                   type="success"
                   showIcon
-                  message={`连通成功！往返耗时: ${modalTestResult.latency_ms}ms`}
+                  title={`连通成功！往返耗时: ${modalTestResult.latency_ms}ms`}
                   description={`测试回复预览: ${modalTestResult.reply_preview || 'OK'}`}
                 />
               ) : (
                 <Alert
                   type="error"
                   showIcon
-                  message="连通失败"
+                  title="连通失败"
                   description={modalTestResult.error || '无法与该大模型端点建立连接'}
                 />
               )}

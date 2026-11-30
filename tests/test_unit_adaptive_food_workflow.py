@@ -465,3 +465,558 @@ def test_observation_envelope_preserves_mcp_payload_and_nested_dianping_paginati
     assert envelope.metadata["pagination"]["next_start_index"] == 5
     assert envelope.metadata["completeness_manifest"]["status"] == "partial"
     assert envelope.data["unknown_provider_field"] == {"kept": True}
+
+
+def test_recommendations_hydrate_candidate_from_dianping_search_entity() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptivePack, FoodEntityType, FoodAdaptationResult
+    from food_agent.research.adaptive.food_workflow import _recommendations
+
+    adaptation = FoodAdaptationResult(
+        entities=(
+            {
+                "entity_id": "shop:双合园",
+                "entity_type": FoodEntityType.SHOP.value,
+                "name": "双合园",
+                "candidate": True,
+                "dishes": ["水饺"],
+                "evidence_refs": ["ref-1"],
+            },
+            {
+                "entity_id": "shop:双合园·海鲜水饺·青岛菜(栈桥店)",
+                "entity_type": FoodEntityType.SHOP.value,
+                "name": "双合园·海鲜水饺·青岛菜(栈桥店)",
+                "candidate": False,
+                "structured_fields": {
+                    "rating": 4.5,
+                    "average_price": 85,
+                    "address": "市南区太平路33号",
+                    "category": "海鲜水饺",
+                    "recommended_dishes": ["大虾烧白菜", "海胆水饺"],
+                    "shop_id": "dp-shuangheyuan",
+                },
+                "evidence_refs": ["dp-ref-1"],
+            },
+        ),
+    )
+
+    recs = _recommendations(adaptation)
+    assert len(recs) >= 1
+    target = next(r for r in recs if "双合园" in r.name)
+    assert target.location == "市南区太平路33号"
+    assert target.score == 4.5
+    assert target.rating == 4.5
+    assert target.average_price == 85
+    assert target.shop_profile is not None
+    assert target.shop_profile["rating"] == 4.5
+    assert target.shop_profile["average_price"] == 85
+    assert target.shop_profile["address"] == "市南区太平路33号"
+    assert "大虾烧白菜" in target.features
+    assert any("大众点评评分 4.5 分" in p for p in target.pros)
+    assert any("人均约 ￥85" in p for p in target.pros)
+    target_dict = target.to_dict()
+    assert target_dict["rating"] == 4.5
+    assert target_dict["price"] == 85
+    assert target_dict["averagePrice"] == 85
+
+
+def test_noise_entities_are_filtered() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptivePack
+
+    assert FoodAdaptivePack._is_invalid_shop_name("世博园附近能有鲁菜老店") is True
+    assert FoodAdaptivePack._is_invalid_shop_name("从不会去网红餐厅") is True
+    assert FoodAdaptivePack._is_invalid_shop_name("圣弥厄尔教堂") is True
+    assert FoodAdaptivePack._is_invalid_shop_name("啤酒屋") is True
+    assert FoodAdaptivePack._is_invalid_shop_name("双合园") is False
+    assert FoodAdaptivePack._is_invalid_shop_name("老东镇啤酒屋") is False
+
+    extracted = FoodAdaptivePack._extract_shops_from_text("我推荐什么双合园，还有老东镇啤酒屋，千万别去圣弥厄尔教堂附近的大排档")
+    assert "双合园" in extracted
+    assert "老东镇啤酒屋" in extracted
+    assert not any("教堂" in s for s in extracted)
+    assert not any("大排档" == s for s in extracted)
+
+
+def test_suzhou_comment_clause_splitting_and_generic_shop_filtering() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptivePack
+
+    assert FoodAdaptivePack._extract_shops_from_text(
+        "虎丘附近没有 坐船山塘街 南端出来后过吊桥到阊门口 去南新路上的稻山村小欢喜或西中市的王记 景德桥边上的小圆楼 自己搜"
+    ) == ("稻山村小欢喜", "王记", "小圆楼")
+    assert FoodAdaptivePack._extract_shops_from_text("楠香雅苑 这边的路边摊 东北亮哥烧烤！[黄金薯R]") == (
+        "东北亮哥烧烤",
+    )
+    assert FoodAdaptivePack._extract_shops_from_text("云磊烧烤，老猪饭店和七里山湘菜馆是朋友装修，味道都还行") == (
+        "云磊烧烤",
+        "老猪饭店",
+        "七里山湘菜馆",
+    )
+    assert FoodAdaptivePack._extract_shops_from_text("牛new、农乐园、龙哥，你就吃去吧[doge]") == ("农乐园",)
+    assert (
+        FoodAdaptivePack._extract_shops_from_text(
+            "惠丰花园北门红绿灯口的一家徐州烧烤还有一家手工馄饨饺子，他们两开在相互的对面"
+        )
+        == ()
+    )
+    assert FoodAdaptivePack._extract_shops_from_text("十年老店，道道有锅气，姑苏白什盘、松鼠桂鱼看着就诱人") == ()
+    assert FoodAdaptivePack._extract_shops_from_text("从来不在虎丘附近吃饭。只有小饭馆") == ()
+    assert FoodAdaptivePack._extract_shops_from_text("这家其实不能算苍蝇馆子") == ()
+    assert (
+        FoodAdaptivePack._extract_shops_from_text(
+            "求本地人推荐苏州虎丘夜市 和苏州美食 来旅游没来得及做美食攻略 #本地人推荐[话题]# #苏州[话题]#"
+        )
+        == ()
+    )
+    assert FoodAdaptivePack._extract_shops_from_text("难找！！但苏州真苍蝇馆子。。。") == ()
+
+
+def test_recommendations_deduplicates_variants_resolving_to_same_dianping_shop() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptationResult, FoodEntityType
+    from food_agent.research.adaptive.food_workflow import _recommendations
+
+    adaptation = FoodAdaptationResult(
+        entities=(
+            {
+                "entity_id": "shop:东北亮哥烧烤",
+                "entity_type": FoodEntityType.SHOP.value,
+                "name": "东北亮哥烧烤",
+                "candidate": True,
+                "evidence_refs": ["ref-1"],
+            },
+            {
+                "entity_id": "shop:东北亮哥烧烤(虎丘店)",
+                "entity_type": FoodEntityType.SHOP.value,
+                "name": "东北亮哥烧烤(虎丘店)",
+                "candidate": True,
+                "structured_fields": {
+                    "rating": 4.6,
+                    "average_price": 68,
+                    "address": "虎丘区楠香雅苑旁",
+                    "shop_id": "dp-liangge",
+                },
+                "evidence_refs": ["ref-2"],
+            },
+        ),
+    )
+
+    recs = _recommendations(adaptation)
+    assert len(recs) == 1
+    assert "东北亮哥烧烤" in recs[0].name
+
+
+@pytest.mark.asyncio
+async def test_managed_mcp_tool_port_streams_per_note_progress_items() -> None:
+    class _StreamingFakeSession(ManagedMcpToolSession):
+        def __init__(self) -> None:
+            super().__init__(None, None)
+            self.calls: list[tuple[PlatformChannel, str, dict[str, Any]]] = []
+            self._snapshot = SimpleNamespace(
+                projection=(
+                    SimpleNamespace(
+                        platform=PlatformChannel.XHS_PC,
+                        capability="xhs_pc.notes.search",
+                        public_name="xhs_notes_search",
+                    ),
+                    SimpleNamespace(
+                        platform=PlatformChannel.XHS_PC,
+                        capability="xhs_pc.notes.detail",
+                        public_name="xhs_notes_detail",
+                    ),
+                )
+            )
+
+        @property
+        def snapshot(self) -> Any:
+            return self._snapshot
+
+        async def call(
+            self,
+            platform: PlatformChannel,
+            capability: str,
+            arguments: dict[str, Any],
+        ) -> SourceCall:
+            self.calls.append((platform, capability, dict(arguments)))
+            if capability == "notes.search":
+                assert arguments.get("include_details") is False
+                assert arguments.get("include_comments") is False
+                data: dict[str, Any] = {
+                    "structuredContent": {
+                        "status": "success",
+                        "items": [
+                            {"note_id": "n1", "title": "虎丘宝藏探店合集", "summary": "本地人常去"},
+                            {"note_id": "n2", "title": "苏州本地人夜宵清单", "summary": "虎丘周边"},
+                        ],
+                        "count": 2,
+                    },
+                    "isError": False,
+                }
+                return SourceCall(
+                    source="xhs",
+                    operation=capability,
+                    success=True,
+                    data=data,
+                    raw_payload=data,
+                )
+            note_id = str(arguments.get("note_id") or "")
+            comments = (
+                [{"id": "c1", "note_id": note_id, "content": "推荐东北亮哥烧烤，味道很正！"}]
+                if note_id == "n1"
+                else [{"id": "c2", "note_id": note_id, "content": "云磊烧烤和农乐园都不错"}]
+            )
+            detail_data: dict[str, Any] = {
+                "structuredContent": {
+                    "status": "success",
+                    "note_id": note_id,
+                    "items": [
+                        {
+                            "note_id": note_id,
+                            "title": f"笔记-{note_id}",
+                            "comments": comments,
+                            "comment_collected_count": len(comments),
+                        }
+                    ],
+                },
+                "isError": False,
+            }
+            return SourceCall(
+                source="xhs",
+                operation=capability,
+                success=True,
+                data=detail_data,
+                raw_payload=detail_data,
+            )
+
+    events: list[dict[str, object]] = []
+
+    async def _sink(frame: dict[str, object]) -> None:
+        events.append(dict(frame))
+
+    session = _StreamingFakeSession()
+    port = ManagedMcpToolPort(
+        session,
+        capabilities={"notes.search", "notes.detail"},
+        progress_sink=_sink,
+    )
+    call = await port.call(
+        "notes.search",
+        {"query": "苏州虎丘美食", "count": 2, "include_details": True, "include_comments": True},
+    )
+
+    item_types = [str(ev.get("item_type") or "") for ev in events if ev.get("kind") == "tool_item"]
+    assert item_types.count("note_found") == 2
+    assert item_types.count("note_comments") == 2
+    assert "candidate_found" in item_types
+    structured = call.data.get("structuredContent") if isinstance(call.data, dict) else None
+    assert isinstance(structured, dict)
+    assert len(structured["items"]) == 2
+
+
+def test_recommendations_cross_link_dianping_photos_dishes_and_reviews() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptivePack
+    from food_agent.research.adaptive.food_workflow import _recommendations
+
+    pack = FoodAdaptivePack()
+    xhs_env = ObservationEnvelope(
+        source="xhs",
+        operation="comments.search",
+        items=(
+            {
+                "comment_id": "xhs-c1",
+                "content": "苏州吃烤肉必冲农乐园！他家南瓜粥真的绝，牛排卷也超嫩[黄金薯R]",
+                "author": {"nickname": "苏城吃货"},
+                "likes": 26,
+            },
+        ),
+        completeness="complete",
+    )
+    dp_search_env = ObservationEnvelope(
+        source="dianping",
+        operation="places.search",
+        items=(
+            {
+                "shop_id": "larvHAwBlLRsiwGY",
+                "name": "农乐园牧场烤肉(苏州中心店)",
+                "url": "https://www.dianping.com/shop/larvHAwBlLRsiwGY",
+                "image_url": "https://img.meituan.net/content/cover_shop.jpg",
+                "rating": 4.5,
+                "review_count": 12207,
+                "average_price": 89,
+                "category": "韩式烤肉",
+                "region": "苏州中心商场",
+                "recommended_dishes": ["南瓜粥", "农乐园秘制牛排卷"],
+            },
+        ),
+        completeness="complete",
+    )
+    dp_detail_env = ObservationEnvelope(
+        source="dianping",
+        operation="places.detail",
+        items=(
+            {
+                "shop_id": "larvHAwBlLRsiwGY",
+                "name": None,
+                "address": "苏州中心商场北区四楼（溜冰场旁）",
+                "business_hours": "11:00-21:30",
+                "phone": "0512-66668888",
+                "photos": [
+                    "https://p1.meituan.net/travelcube/ui_icon.png",
+                    "https://img.meituan.net/content/env_photo_1.jpg",
+                    "data:image/png;base64,iVBORw0KGgo=",
+                ],
+            },
+        ),
+        completeness="complete",
+    )
+    dp_reviews_payload = {
+        "shop": {"shop_id": "larvHAwBlLRsiwGY", "name": "农乐园牧场烤肉(苏州中心店)"},
+        "items": [
+            {
+                "review_id": "rev-101",
+                "user": {"name": "爱跳迪斯科"},
+                "rating": 4.5,
+                "score_breakdown": {"口味": 5.0, "环境": 4.5, "服务": 4.5},
+                "consumption": "¥85/人",
+                "recommended_dishes": ["每日现熬南瓜粥", "农乐园秘制牛排卷"],
+                "content": "按惯例先喝南瓜粥，细腻香甜！秘制牛排卷经过腌制，入味又有嚼劲，一口沦陷。\n浇汁横膈膜\n端上来肉汁饱满，完全没有油脂腥味，非常推荐。",
+                "images": [
+                    {"large_url": "https://qcloud.dpfile.com/pc/dish_pumpkin_1.jpg"},
+                    {"large_url": "https://qcloud.dpfile.com/pc/dish_beef_2.jpg"},
+                ],
+            }
+        ],
+    }
+    dp_reviews_env = ObservationEnvelope(
+        source="dianping",
+        operation="reviews.search",
+        data={"content": [{"type": "json", "json": dp_reviews_payload}], "isError": False},
+    )
+
+    adaptation = pack.adapt_observation((xhs_env, dp_search_env, dp_detail_env, dp_reviews_env))
+    recs = _recommendations(adaptation)
+    assert len(recs) >= 1
+    rec = recs[0]
+    dto = rec.to_dict()
+
+    assert dto["name"] == "农乐园牧场烤肉(苏州中心店)"
+    assert dto["rating"] == 4.5
+    assert dto["averagePrice"] == 89
+    assert dto["reviewCount"] == 12207
+    assert dto["openingHours"] == "11:00-21:30"
+    assert dto["phone"] == "0512-66668888"
+    # UI icon and data URI must be filtered out while real shop/diner photos remain
+    assert "https://img.meituan.net/content/cover_shop.jpg" in dto["images"]
+    assert "https://img.meituan.net/content/env_photo_1.jpg" in dto["images"]
+    assert "https://qcloud.dpfile.com/pc/dish_pumpkin_1.jpg" in dto["images"]
+    assert not any("travelcube" in u or u.startswith("data:") for u in dto["images"])
+
+    dish_by_name = {d["name"]: d for d in dto["dishDetails"]}
+    assert "南瓜粥" in dish_by_name
+    assert "农乐园秘制牛排卷" in dish_by_name
+    assert "浇汁横膈膜" in dish_by_name
+    # 南瓜粥 must match BOTH the Dianping review AND the XHS comment!
+    pumpkin = dish_by_name["南瓜粥"]
+    assert pumpkin["mentionCount"] == 2
+    assert set(pumpkin["sources"]) == {"dianping", "xhs"}
+    assert pumpkin["imageUrl"] in {
+        "https://qcloud.dpfile.com/pc/dish_pumpkin_1.jpg",
+        "https://qcloud.dpfile.com/pc/dish_beef_2.jpg",
+    }
+    # 农乐园秘制牛排卷 must match stripped alias "牛排卷" / "秘制牛排卷" across both platforms
+    beef = dish_by_name["农乐园秘制牛排卷"]
+    assert beef["mentionCount"] == 2
+    assert dto["scoreBreakdown"]["口味"] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_dianping_places_search_strips_redundant_target_city_prefix() -> None:
+    captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _RecordingSession:
+        snapshot = None
+
+        async def open(self, context: Any) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        async def call(
+            self,
+            platform: PlatformChannel,
+            capability: str,
+            arguments: dict[str, Any],
+        ) -> SourceCall:
+            captured_calls.append((capability, dict(arguments)))
+            return SourceCall(source="dianping", operation=capability, success=True, data={"items": []})
+
+    port = ManagedMcpToolPort(
+        _RecordingSession(),
+        capabilities={"places.search"},
+        target_city="苏州",
+    )
+    await port.call("places.search", {"keyword": "苏州 农乐园"})
+    assert len(captured_calls) == 1
+    cap, args = captured_calls[0]
+    assert cap == "places.search"
+    assert args["city"] == "苏州"
+    assert args["keyword"] == "农乐园"
+
+
+def test_xhs_headline_noise_rejection_city_prefix_dedup_and_single_note_dish_linking() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import FoodAdaptivePack
+    from food_agent.research.adaptive.food_workflow import _recommendations
+
+    assert FoodAdaptivePack.extract_shops_from_text("苏州吃到了人生美式烟熏烤肉！！") == ()
+    assert FoodAdaptivePack.extract_shops_from_text("苏州园区！top级的日式烧肉...") == ()
+    assert FoodAdaptivePack.extract_shops_from_text("苏州极品烤肉！！四刷！（好便宜好好吃") == ()
+    assert FoodAdaptivePack.extract_shops_from_text("感谢陈赫🙏苏州极品穷鬼烤肉。。。。") == ()
+
+    assert FoodAdaptivePack.extract_shops_from_text("苏州学士路玖泉里烤肉") == ("玖泉里烤肉",)
+    assert FoodAdaptivePack.extract_shops_from_text("苏州玖泉里烤肉测评") == ("玖泉里烤肉",)
+    assert FoodAdaptivePack.extract_shops_from_text("常熟柳真真烤肉") == ("柳真真烤肉",)
+    assert FoodAdaptivePack.extract_shops_from_text("避雷流浪泡泡自助烤肉") == ("流浪泡泡自助烤肉",)
+
+    pack = FoodAdaptivePack()
+    # Stage 1: XHS comments mine candidate shop names & diner consensus without blogger marketing image pollution
+    adaptation = pack.adapt_observation(
+        [
+            ObservationEnvelope(
+                source="xhs",
+                operation="notes.search",
+                items=(
+                    {
+                        "note_id": "n-jql-1",
+                        "title": "苏州学士路玖泉里烤肉",
+                        "desc": "本地人常去！必点厚切五花肉、秘制牛排卷，现熬南瓜粥无限续！ #苏州美食",
+                        "images": [
+                            "https://sns-webpic-qc.xhscdn.com/2026/jql_pork_1.jpg",
+                            "https://sns-webpic-qc.xhscdn.com/2026/jql_beef_2.jpg",
+                        ],
+                        "comments": [
+                            {
+                                "id": "c-jql-1",
+                                "note_id": "n-jql-1",
+                                "content": "他家厚切五花肉烤得焦香，冷面也很清爽！",
+                            },
+                            {
+                                "id": "c-jql-2",
+                                "note_id": "n-jql-1",
+                                "content": "秘制牛排卷每次去必点，周末晚上稍微要排队",
+                            },
+                        ],
+                    },
+                    {
+                        "note_id": "n-marketing-zero-comments",
+                        "title": "苏州常熟柳真真烤肉绝绝子",
+                        "desc": "纯博主软文无任何食客评论",
+                        "images": ["https://sns-webpic-qc.xhscdn.com/2026/marketing.jpg"],
+                        "comments": [],
+                    },
+                ),
+                completeness="complete",
+                expected_count=2,
+            ),
+            # Stage 2: Dianping provides authoritative store photos, price, rating, address, hours, and dish photos
+            ObservationEnvelope(
+                source="dianping",
+                operation="places.detail",
+                items=(
+                    {
+                        "shop_id": "dp-jql-001",
+                        "name": "玖泉里烤肉(学士街店)",
+                        "rating": 4.8,
+                        "average_price": 98,
+                        "review_count": 1260,
+                        "region": "沧浪亭/学士街",
+                        "address": "苏州市姑苏区学士街288号",
+                        "opening_hours": "11:00-23:30",
+                        "category": "韩式烤肉",
+                        "image_url": "https://p0.meituan.net/biztone/dp_jql_cover.jpg",
+                        "images": [
+                            "https://p0.meituan.net/biztone/dp_jql_cover.jpg",
+                            "https://p0.meituan.net/biztone/dp_jql_env.jpg",
+                        ],
+                        "recommended_dishes": ["厚切五花肉", "秘制牛排卷", "冷面"],
+                        "score_breakdown": {"口味": 4.8, "环境": 4.7, "服务": 4.8},
+                    },
+                ),
+                completeness="complete",
+                expected_count=1,
+            ),
+            ObservationEnvelope(
+                source="dianping",
+                operation="reviews.search",
+                metadata={"shop_id": "dp-jql-001"},
+                items=(
+                    {
+                        "review_id": "dp-rev-1",
+                        "rating": 5.0,
+                        "content": "厚切五花肉油脂香气十足，店员帮忙烤得火候刚好！",
+                        "recommended_dishes": ["厚切五花肉"],
+                        "images": ["https://qcloud.dpfile.com/pc/dp_jql_pork_real.jpg"],
+                    },
+                ),
+                completeness="complete",
+                expected_count=1,
+            ),
+        ]
+    )
+
+    recs = _recommendations(adaptation)
+    # 0-comment marketing note ("柳真真烤肉") must NOT become a candidate; only comment-verified shop survives
+    assert [r.name for r in recs] == ["玖泉里烤肉(学士街店)"]
+    dto = recs[0].to_dict()
+    # Authoritative photos come strictly from Dianping (no xhscdn blogger cover pollution)
+    assert len(dto["images"]) == 3
+    assert all("xhscdn.com" not in url for url in dto["images"])
+    assert dto["rating"] == 4.8
+    assert dto["averagePrice"] == 98
+    assert dto["openingHours"] == "11:00-23:30"
+    assert dto["location"] == "苏州市姑苏区学士街288号"
+    dish_map = {d["name"]: d for d in dto["dishDetails"]}
+    assert "厚切五花肉" in dish_map
+    assert "秘制牛排卷" in dish_map
+    assert "冷面" in dish_map
+    assert dish_map["厚切五花肉"]["imageUrl"] == "https://qcloud.dpfile.com/pc/dp_jql_pork_real.jpg"
+    assert set(dish_map["厚切五花肉"]["sources"]) == {"dianping", "xhs"}
+
+
+def test_provider_comment_items_extracts_items_comments_and_replies() -> None:
+    from food_agent.domain_packs.food.adaptive_pack import provider_comment_items
+
+    mcp_search_payload = {
+        "structuredContent": {
+            "status": "success",
+            "items": [
+                {
+                    "note_id": "n-suzhou-1",
+                    "title": "求推荐虎丘本地人吃的馆子",
+                    "comments": [
+                        {
+                            "id": "c-1",
+                            "comment_id": "c-1",
+                            "note_id": "n-suzhou-1",
+                            "text": "蹲一个本地人推荐！",
+                            "content": "蹲一个本地人推荐！",
+                            "replies_detail": [
+                                {
+                                    "id": "c-1-r1",
+                                    "comment_id": "c-1-r1",
+                                    "note_id": "n-suzhou-1",
+                                    "text": "楠香雅苑这边的东北亮哥烧烤不错！",
+                                    "content": "楠香雅苑这边的东北亮哥烧烤不错！",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+        }
+    }
+    extracted = provider_comment_items(mcp_search_payload, operation="notes.search")
+    ids = [c.get("comment_id") for c in extracted]
+    assert ids == ["c-1", "c-1-r1"]
+
+
+
+
+

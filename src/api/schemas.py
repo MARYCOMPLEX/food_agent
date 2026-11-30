@@ -152,6 +152,13 @@ class FavoriteAddRequest(BaseModel):
     """POST /v1/favorites 请求体."""
 
     restaurantId: str = Field(..., description="餐厅Hash ID (32字符)")
+    name: str | None = Field(None, description="可选餐厅名称（用于即时补齐门店档案）")
+    cuisine: str | None = Field(None, description="可选菜系/品类")
+    category: str | None = Field(None, description="可选分类别名")
+    rating: float | None = Field(None, description="可选权威评分 (>1.0)")
+    priceRange: str | float | int | None = Field(None, description="可选人均价格")
+    location: str | None = Field(None, description="可选位置/商圈")
+    tags: list[str] | None = Field(None, description="可选标签列表")
 
 
 class FavoriteResponse(BaseModel):
@@ -230,6 +237,13 @@ class SearchRequest(BaseModel):
     query: str = Field(..., description="搜索查询")
     session_id: str | None = Field(None, description="会话ID")
     reset_context: bool = Field(False, description="是否重置对话上下文")
+
+    @field_validator("query")
+    @classmethod
+    def validate_non_blank_query(cls, value: str) -> str:
+        if not value or not value.strip():
+            raise ValueError("query must not be empty or whitespace")
+        return value.strip()
 
 
 class SearchResponse(BaseModel):

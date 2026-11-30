@@ -22,10 +22,10 @@ export function useIsMobile(breakpoint: number = 768): boolean {
 
     const mql = window.matchMedia(`(max-width: ${breakpoint}px)`)
     const update = (e: MediaQueryListEvent | MediaQueryList) => {
-      setIsMobile(e.matches)
+      setIsMobile((prev) => (prev === e.matches ? prev : e.matches))
     }
 
-    setIsMobile(mql.matches)
+    update(mql)
 
     if (mql.addEventListener) {
       mql.addEventListener('change', update)

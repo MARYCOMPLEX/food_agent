@@ -56,7 +56,7 @@ export function ControversyPanel({
         </Space>
       ),
       children: (
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           {item.summary && (
             <Typography.Paragraph type="secondary" style={{ fontSize: 12, marginBottom: 8 }}>
               争议综述：{item.summary}
@@ -80,14 +80,14 @@ export function ControversyPanel({
                         <span style={{ fontSize: 12 }}>{side.label || (isPro ? '支持方立场' : '反对方立场')}</span>
                       </Space>
                     }
-                    bordered
+                    variant="outlined"
                     style={{
                       height: '100%',
                       background: isPro ? '#f6ffed' : '#fff1f0',
                       borderColor: isPro ? '#b7eb8f' : '#ffa39e',
                     }}
                   >
-                    <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                    <Space orientation="vertical" size={4} style={{ width: '100%' }}>
                       {side.summary && (
                         <Typography.Text style={{ fontSize: 12 }}>
                           {side.summary}
@@ -127,7 +127,7 @@ export function ControversyPanel({
   })
 
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         共发现 {controversies.length} 项用户评论中的体验分歧焦点：
       </Typography.Text>

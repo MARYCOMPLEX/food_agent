@@ -288,7 +288,7 @@ def test_search_routes_do_not_import_legacy_task_state_or_orchestrator_implement
     assert "food_agent.contracts" in imported
 
 
-async def test_refine_falls_back_to_start_new_on_not_found_error() -> None:
+async def test_refine_maps_only_the_contract_not_found_error_to_404() -> None:
     class _NotFound(_ResearchTaskSpy):
         async def refine(
             self,
@@ -310,9 +310,10 @@ async def test_refine_falls_back_to_start_new_on_not_found_error() -> None:
             raise KeyError("adapter invariant")
 
     request = UnifiedSearchRequest(sessionId="missing", query="refine")
-    result = await routes.unified_search(request, _NotFound())
-    assert result["success"] is True
-    assert result["data"]["action"] == "new_search"
+    with pytest.raises(HTTPException) as exc_info:
+        await routes.unified_search(request, _NotFound())
+    assert exc_info.value.status_code == 404
+    assert exc_info.value.detail == "Session not found"
 
     with pytest.raises(KeyError, match="adapter invariant"):
         await routes.unified_search(request, _Broken())
@@ -336,8 +337,9 @@ def test_openapi_has_no_refresh_route_during_s2() -> None:
     from api.main import app
 
     paths = set(app.openapi()["paths"])
+    search_paths = {path for path in paths if path.startswith("/v1/search")}
 
-    assert not any("refresh" in path.casefold() for path in paths)
+    assert not any("refresh" in path.casefold() for path in search_paths)
     assert {
         "/v1/search/",
         "/v1/search/stream/{sessionId}",

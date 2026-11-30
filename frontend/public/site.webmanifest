@@ -1,0 +1,23 @@
+{
+  "name": "Food Agent · 智能探店核验工作台",
+  "short_name": "Food Agent",
+  "description": "多源真实食客评价交叉核验与反水军探店助手",
+  "start_url": "/chat",
+  "display": "standalone",
+  "background_color": "#FAF9F6",
+  "theme_color": "#1F1E1B",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "32x32 64x64",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-app.svg",
+      "sizes": "192x192 512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -51,6 +51,10 @@ class SearchEventEmitter:
     def _steps_legacy(self) -> list[dict[str, str]]:
         return self._step_projection.steps
 
+    def clear_steps(self) -> None:
+        self._step_projection.reset()
+        self._completed = False
+
     def reset(self) -> None:
         self._step_projection.reset()
         self._completed = False
@@ -164,6 +168,9 @@ class SearchEventEmitter:
         total: int,
         filtered: int = 0,
         restaurants: list[dict[str, Any]] | None = None,
+        *,
+        evidence: list[dict[str, Any]] | None = None,
+        controversies: list[dict[str, Any]] | None = None,
     ) -> None:
         data: dict[str, Any] = {
             "summary": summary,
@@ -174,6 +181,10 @@ class SearchEventEmitter:
         if restaurants is not None:
             data["restaurants"] = restaurants
             data["recommendations"] = restaurants
+        if evidence is not None:
+            data["evidence"] = evidence
+        if controversies is not None:
+            data["controversies"] = controversies
         await self.emit(
             SearchEvent(
                 type=SearchEventType.RESULT,

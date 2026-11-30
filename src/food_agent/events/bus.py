@@ -221,21 +221,25 @@ class RedisStreamEventBus:
         key = self._key(session_id)
         cursor = last_id or STREAM_START
         block_ms = self._heartbeat * 1000
-        while True:
-            resp = await self._redis.xread({key: cursor}, count=50, block=block_ms)
-            if not resp:
-                yield "heartbeat", SearchEvent(
-                    type=SearchEventType.PROGRESS,
-                    data={"heartbeat": True},
-                )
-                continue
-            _, entries = resp[0]
-            for entry_id, fields in entries:
-                event = SearchEvent.from_json(fields["payload"])
-                cursor = entry_id
-                yield entry_id, event
-                if event.is_terminal:
-                    return
+        sse_active_connections.inc()
+        try:
+            while True:
+                resp = await self._redis.xread({key: cursor}, count=50, block=block_ms)
+                if not resp:
+                    yield "heartbeat", SearchEvent(
+                        type=SearchEventType.PROGRESS,
+                        data={"heartbeat": True},
+                    )
+                    continue
+                _, entries = resp[0]
+                for entry_id, fields in entries:
+                    event = SearchEvent.from_json(fields["payload"])
+                    cursor = entry_id
+                    yield entry_id, event
+                    if event.is_terminal:
+                        return
+        finally:
+            sse_active_connections.dec()
 
     async def reset(self, session_id: str) -> None:
         await self._redis.delete(self._key(session_id))

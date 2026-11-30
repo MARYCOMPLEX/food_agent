@@ -1,25 +1,20 @@
-const getDeviceId = (): string => {
-  let id = localStorage.getItem('deviceId')
-  if (!id) {
-    id = crypto.randomUUID()
-    localStorage.setItem('deviceId', id)
-  }
-  return id
-}
+import {
+  getDefaultHeaders,
+  getDeviceId,
+  getTenantId,
+  resolveApiUrl,
+} from '../shared/api/config'
 
-const getHeaders = (): HeadersInit => ({
-  'Content-Type': 'application/json',
-  'X-Device-Id': getDeviceId(),
-})
+const getHeaders = (): HeadersInit => getDefaultHeaders()
 
 export async function apiGet<T>(path: string): Promise<T> {
-  const res = await fetch(path, { headers: getHeaders() })
+  const res = await fetch(resolveApiUrl(path), { headers: getHeaders() })
   if (!res.ok) throw new Error(`API error: ${res.status}`)
   return res.json()
 }
 
 export async function apiPost<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     method: 'POST',
     headers: getHeaders(),
     body: JSON.stringify(body),
@@ -29,13 +24,13 @@ export async function apiPost<T>(path: string, body: unknown): Promise<T> {
 }
 
 export async function apiDelete<T>(path: string): Promise<T> {
-  const res = await fetch(path, { method: 'DELETE', headers: getHeaders() })
+  const res = await fetch(resolveApiUrl(path), { method: 'DELETE', headers: getHeaders() })
   if (!res.ok) throw new Error(`API error: ${res.status}`)
   return res.json()
 }
 
 export async function apiPut<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(resolveApiUrl(path), {
     method: 'PUT',
     headers: getHeaders(),
     body: JSON.stringify(body),
@@ -44,4 +39,4 @@ export async function apiPut<T>(path: string, body: unknown): Promise<T> {
   return res.json()
 }
 
-export { getDeviceId }
+export { getDeviceId, getTenantId }

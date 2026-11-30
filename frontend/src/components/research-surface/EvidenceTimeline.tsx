@@ -74,9 +74,10 @@ export function EvidenceTimeline({
     const isXhs = (ev.source || '').toLowerCase().includes('xhs')
 
     return {
-      dot: stanceIcon,
+      key: ev.evidenceId,
+      icon: stanceIcon,
       color: tagColor,
-      children: (
+      content: (
         <Card
           size="small"
           hoverable
@@ -86,7 +87,7 @@ export function EvidenceTimeline({
           }}
           onClick={() => onFocusEvidence?.(ev.evidenceId)}
         >
-          <Space direction="vertical" size={4} style={{ width: '100%' }}>
+          <Space orientation="vertical" size={4} style={{ width: '100%' }}>
             <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
               <Space size={4}>
                 <Tag color={isXhs ? 'magenta' : 'orange'}>
@@ -133,8 +134,8 @@ export function EvidenceTimeline({
   })
 
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
-      <Space direction="vertical" size="small" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
+      <Space orientation="vertical" size="small" style={{ width: '100%' }}>
         <Input
           placeholder="按关键词搜索评论证据..."
           prefix={<SearchOutlined />}

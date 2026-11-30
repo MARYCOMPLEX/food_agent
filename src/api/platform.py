@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import suppress
-from datetime import UTC, datetime
-import os
+from datetime import UTC, datetime, timedelta
+import json
+import sys
+import time
 from typing import Any
+import urllib.error
+import urllib.request
+import uuid
 
 from fastapi import APIRouter, Depends, Header, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -14,17 +20,54 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.routing import APIRoute
 from loguru import logger
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
-import httpx
-
-from food_agent.config import settings
 
 from api.deps import get_current_user_id
+from food_agent.contracts import (
+    clear_platform_challenge,
+    get_platform_challenge_url,
+    get_platform_ops_port,
+    is_platform_challenge_active,
+    note_platform_challenge,
+)
 from food_agent.contracts.account_service import (
     AccountServiceControlPlaneError,
+    McpToolDescriptor,
     PlatformChannel,
     RemoteSideEffect,
     validate_remote_payload,
 )
+
+_KNOWN_BUILTIN_CHANNELS = frozenset(
+    {
+        "dianping",
+        "xhs_pc",
+        "xhs_creator",
+        "xhs",
+        "xiaohongshu",
+        "ctrip",
+        "xiecheng",
+        "ctrip_flight",
+        "ctrip_hotel",
+    }
+)
+
+
+def note_platform_challenge_required(platform: str, ttl_seconds: float = 900.0) -> None:
+    """Record a recent provider risk/challenge state so cached heartbeats remain consistent."""
+    note_platform_challenge(platform, ttl_seconds=ttl_seconds)
+
+
+def _resolve_valid_channel(platform: str, registry: Any) -> PlatformChannel:
+    cleaned = str(platform or "").strip()
+    if not cleaned:
+        raise ValueError("empty platform channel")
+    configured: set[str] = set()
+    for cfg in getattr(registry, "configs", ()) or ():
+        for ch in getattr(cfg, "channels", ()) or ():
+            configured.add(str(getattr(ch, "value", ch)))
+    if cleaned not in _KNOWN_BUILTIN_CHANNELS and cleaned not in configured:
+        raise ValueError(f"unsupported platform channel: {cleaned}")
+    return PlatformChannel(cleaned)
 
 
 class _StrictModel(BaseModel):
@@ -207,6 +250,9 @@ def _account_projection(account: Any) -> dict[str, Any]:
     # internal attribute to a response model in the future.
     platform = getattr(account, "platform", None)
     platform_value = getattr(platform, "value", platform)
+    c_url = getattr(account, "challenge_url", None) or (
+        get_platform_challenge_url(str(platform_value)) if platform_value else None
+    )
     return {
         "tenant_id": getattr(account, "tenant_id", None),
         "service_id": getattr(account, "service_id", None),
@@ -224,6 +270,7 @@ def _account_projection(account: Any) -> dict[str, Any]:
         or getattr(account, "provider_subject_ref", None),
         "created_at": getattr(account, "created_at", None),
         "updated_at": getattr(account, "updated_at", None),
+        "challenge_url": c_url,
     }
 
 
@@ -233,6 +280,9 @@ def _flow_projection(flow: Any) -> dict[str, Any]:
     account = getattr(flow, "account", None)
     platform = getattr(flow, "platform", None) or getattr(account, "platform", None)
     platform_value = getattr(platform, "value", platform)
+    c_url = getattr(flow, "challenge_url", None) or (
+        get_platform_challenge_url(str(platform_value)) if platform_value else None
+    )
     return {
         "flow_id": flow.flow_id,
         "service_id": getattr(flow, "service_id", None),
@@ -249,6 +299,7 @@ def _flow_projection(flow: Any) -> dict[str, Any]:
             getattr(flow, "error_code", None), "value", getattr(flow, "error_code", None)
         ),
         "error_message": getattr(flow, "error_message", None),
+        "challenge_url": c_url,
     }
 
 
@@ -288,10 +339,14 @@ def _effective_tenant_id(principal_id: str | None) -> str:
             "00000000-0000-0000-0000-000000000000",
             "default",
         )
-        or str(principal_id).startswith("user_")
+        or str(principal_id).startswith(("user_", "dev_"))
     ):
         return "default"
-    return principal_id
+    try:
+        uuid.UUID(str(principal_id))
+        return "default"
+    except (ValueError, TypeError):
+        return principal_id
 
 
 @router.get("/account-services/{platform}/tools")
@@ -314,7 +369,7 @@ async def list_account_service_tools(
             },
         )
     try:
-        channel = PlatformChannel(platform)
+        channel = _resolve_valid_channel(platform, registry)
         if hasattr(registry, "ensure_fresh"):
             await registry.ensure_fresh(channel)
         tools = registry.tools_for(channel)
@@ -396,7 +451,7 @@ async def call_account_service_tool(
             },
         )
     try:
-        channel = PlatformChannel(platform)
+        channel = _resolve_valid_channel(platform, registry)
         effective_tenant = _effective_tenant_id(principal_id)
         result = await registry.call_tool(
             platform=channel,
@@ -439,7 +494,7 @@ async def invoke_account_service_source(
             },
         )
     try:
-        channel = PlatformChannel(platform)
+        channel = _resolve_valid_channel(platform, registry)
         effective_tenant = _effective_tenant_id(principal_id)
         result = await registry.invoke_for_platform(
             tenant_ref=effective_tenant,
@@ -465,6 +520,79 @@ async def invoke_account_service_source(
             return _remote_failure(exc)
         return _unexpected()
     return _success(result)
+
+
+@router.get("/accounts")
+async def list_platform_accounts(
+    request: Request,
+    verify: bool = False,
+    principal_id: str = Depends(get_current_user_id),
+) -> Any:
+    """List redacted account projections across configured channels (zero credential exposure)."""
+
+    async def operation() -> Any:
+        service = _service(request)
+        effective_tenant = _effective_tenant_id(principal_id)
+        registry = getattr(request.app.state, "account_service_registry", None)
+        channels: list[str] = []
+        for cfg in getattr(registry, "configs", ()) or ():
+            for ch in getattr(cfg, "channels", ()) or ():
+                val = str(getattr(ch, "value", ch))
+                if val and val not in channels:
+                    channels.append(val)
+        if not channels:
+            channels = ["xhs_pc", "dianping"]
+
+        accounts: list[dict[str, Any]] = []
+        for ch_name in channels:
+            try:
+                acc = await service.get_account(
+                    tenant_id=effective_tenant,
+                    principal_id=principal_id,
+                    platform=ch_name,
+                    account_ref="default",
+                    verify=verify,
+                )
+                proj = _account_projection(acc)
+                has_session = int(proj.get("session_version") or 0) > 0
+                if verify:
+                    if proj.get("status") == "active" and proj.get("health") not in _INVALID_ACCOUNT_HEALTH:
+                        clear_platform_challenge(ch_name)
+                    elif proj.get("status") == "degraded" and proj.get("health") == "challenge_required" and has_session:
+                        clear_platform_challenge(ch_name)
+                        proj["status"] = "active"
+                        proj["health"] = "healthy"
+                elif proj.get("health") == "challenge_required":
+                    if not is_platform_challenge_active(ch_name) and proj.get("status") == "degraded" and has_session:
+                        proj["status"] = "active"
+                        proj["health"] = "healthy"
+                elif is_platform_challenge_active(ch_name) and proj.get("health") not in _INVALID_ACCOUNT_HEALTH:
+                    proj["health"] = "challenge_required"
+                accounts.append(proj)
+            except AccountServiceControlPlaneError as exc:
+                fallback_health = (
+                    "challenge_required"
+                    if is_platform_challenge_active(ch_name)
+                    else ("missing_session" if exc.status_code == 404 else "degraded")
+                )
+                accounts.append(
+                    {
+                        "tenant_id": effective_tenant,
+                        "service_id": None,
+                        "platform": ch_name,
+                        "account_ref": "default",
+                        "alias": f"{ch_name} 默认账号",
+                        "status": "unauthenticated" if exc.status_code == 404 else "unavailable",
+                        "health": fallback_health,
+                        "session_version": None,
+                        "provider_subject_id": None,
+                        "created_at": None,
+                        "updated_at": None,
+                    }
+                )
+        return _success(accounts)
+
+    return await _run(operation)
 
 
 @router.post("/accounts")
@@ -494,6 +622,7 @@ async def get_platform_account(
     request: Request,
     platform: str,
     account_ref: str,
+    verify: bool = False,
     principal_id: str = Depends(get_current_user_id),
 ) -> Any:
     async def operation() -> Any:
@@ -504,6 +633,7 @@ async def get_platform_account(
             principal_id=principal_id,
             platform=platform,
             account_ref=account_ref,
+            verify=verify,
         )
         return _success(_account_projection(account))
 
@@ -605,6 +735,360 @@ async def reauthenticate_platform_account(
     )
 
 
+_LOCAL_BROWSER_FLOWS: dict[str, dict[str, Any]] = {}
+
+_XHS_VISIBLE_BROWSER_SCRIPT = r"""
+import base64
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+from playwright.sync_api import sync_playwright
+
+import_url = sys.argv[1]
+tenant_ref = sys.argv[2]
+timeout_sec = float(sys.argv[3])
+
+def try_import(cookies, storage_map):
+    cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name") and c.get("value"))
+    enc_session = base64.urlsafe_b64encode(cookie_str.encode("utf-8")).decode("ascii")
+    payload = {"tenant_ref": tenant_ref, "encoded_session": enc_session}
+    if storage_map:
+        payload["encoded_storage"] = base64.urlsafe_b64encode(
+            json.dumps(storage_map, ensure_ascii=False).encode("utf-8")
+        ).decode("ascii")
+    req = urllib.request.Request(
+        import_url,
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def main():
+    checked_sessions = set()
+    initial_settled = False
+    with sync_playwright() as pw:
+        browser = None
+        for channel in ("chrome", "msedge", None):
+            try:
+                kwargs = {"headless": False, "args": ["--disable-blink-features=AutomationControlled"]}
+                if channel:
+                    kwargs["channel"] = channel
+                browser = pw.chromium.launch(**kwargs)
+                break
+            except Exception:
+                continue
+        if browser is None:
+            print(json.dumps({"ok": False, "error": "本机未找到可用 Chrome / Edge 浏览器，请改用手动导入 Cookie"}), flush=True)
+            return
+
+        context = browser.new_context(viewport={"width": 1280, "height": 840})
+        page = context.new_page()
+        auth_hint = {"confirmed": False}
+
+        def on_response(resp):
+            try:
+                u = resp.url
+                if "/api/sns/web/v2/user/me" in u and resp.status == 200:
+                    body = resp.json()
+                    data = (body or {}).get("data") or {}
+                    if isinstance(data, dict) and data.get("guest") is False:
+                        auth_hint["confirmed"] = True
+                elif ("/api/sns/web/v1/login/qrcode/status" in u or "/api/sns/web/v2/login/code" in u) and resp.status == 200:
+                    auth_hint["confirmed"] = True
+            except Exception:
+                pass
+
+        page.on("response", on_response)
+        try:
+            page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded", timeout=35000)
+        except Exception:
+            pass
+
+        time.sleep(2.5)
+        try:
+            init_cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+            for c in init_cookies:
+                if c.get("name") == "web_session" and c.get("value") and not auth_hint["confirmed"]:
+                    checked_sessions.add(c["value"])
+            initial_settled = True
+        except Exception:
+            pass
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if not browser.is_connected() or page.is_closed():
+                print(json.dumps({"ok": False, "cancelled": True, "error": "浏览器窗口已关闭，未完成小红书登录授权"}), flush=True)
+                return
+            try:
+                cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+                ws = next((c["value"] for c in cookies if c.get("name") == "web_session" and c.get("value")), "")
+                has_id_tok = any(c.get("name") == "id_token" and c.get("value") for c in cookies)
+                should_probe = bool(ws) and (auth_hint["confirmed"] or has_id_tok or (initial_settled and ws not in checked_sessions))
+                if should_probe:
+                    checked_sessions.add(ws)
+                    auth_hint["confirmed"] = False
+                    time.sleep(1.0)
+                    cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+                    storage_map = {}
+                    try:
+                        storage_map = page.evaluate(
+                            "() => ({ b1: localStorage.getItem('b1') || '', webSsk: localStorage.getItem('webSsk') || '' })"
+                        ) or {}
+                    except Exception:
+                        storage_map = {}
+                    try:
+                        imported = try_import(cookies, storage_map)
+                        if imported.get("success"):
+                            try:
+                                browser.close()
+                            except Exception:
+                                pass
+                            print(json.dumps({"ok": True, "data": imported.get("data") or {}}), flush=True)
+                            return
+                    except Exception:
+                        pass
+            except Exception:
+                if not browser.is_connected() or page.is_closed():
+                    print(json.dumps({"ok": False, "cancelled": True, "error": "浏览器窗口已关闭，未完成小红书登录授权"}), flush=True)
+                    return
+            time.sleep(1.5)
+
+        try:
+            browser.close()
+        except Exception:
+            pass
+        print(json.dumps({"ok": False, "expired": True, "error": "浏览器登录等待超时，请重试"}), flush=True)
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": f"本机浏览器辅助登录异常: {type(exc).__name__}"}), flush=True)
+"""
+
+
+def _resolve_xhs_base_url(request: Request) -> tuple[str, str]:
+    mcp_storage = getattr(request.app.state, "mcp_service_storage", None)
+    if mcp_storage is not None:
+        try:
+            for item in mcp_storage.list_services(enabled_only=True):
+                channels = item.get("channels") or []
+                if "xhs_pc" in channels or item.get("service_id") == "xhs-mcp-service":
+                    base = str(item.get("base_url") or "http://127.0.0.1:8101").rstrip("/")
+                    sid = str(item.get("service_id") or "xhs-mcp-service")
+                    return base, sid
+        except Exception:
+            pass
+    return "http://127.0.0.1:8101", "xhs-mcp-service"
+
+
+def _local_browser_flow_projection(entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "flow_id": entry["flow_id"],
+        "service_id": entry["service_id"],
+        "platform": entry["platform"],
+        "account_ref": entry["account_ref"],
+        "state": entry["state"],
+        "created_at": entry["created_at"],
+        "expires_at": entry["expires_at"],
+        "updated_at": entry["updated_at"],
+        "qr_expires_at": entry["qr_expires_at"],
+        "provider_subject_id": entry.get("provider_subject_id"),
+        "error_code": entry.get("error_code"),
+        "error_message": entry.get("error_message"),
+        "challenge_url": None,
+    }
+
+
+async def _start_xhs_browser_flow(
+    request: Request,
+    account_ref: str,
+    effective_tenant: str,
+) -> dict[str, Any]:
+    for old_id, old_entry in list(_LOCAL_BROWSER_FLOWS.items()):
+        if (
+            old_entry.get("account_ref") == account_ref
+            and old_entry.get("state") not in {"succeeded", "failed", "expired", "cancelled"}
+        ):
+            proc_old = old_entry.get("proc")
+            if proc_old is not None and proc_old.returncode is None:
+                with suppress(Exception):
+                    proc_old.terminate()
+            old_entry["state"] = "cancelled"
+            old_entry["updated_at"] = datetime.now(UTC).isoformat()
+
+    base_url, service_id = _resolve_xhs_base_url(request)
+    import_url = f"{base_url}/v1/accounts/xhs_pc/{account_ref}/session/import"
+    now = datetime.now(UTC)
+    expires = now + timedelta(seconds=180)
+    flow_id = f"xhs-browser-flow-{uuid.uuid4().hex[:16]}"
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _XHS_VISIBLE_BROWSER_SCRIPT,
+        import_url,
+        effective_tenant,
+        "180",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    entry: dict[str, Any] = {
+        "flow_id": flow_id,
+        "service_id": service_id,
+        "platform": "xhs_pc",
+        "account_ref": account_ref,
+        "tenant_id": effective_tenant,
+        "state": "qr_ready",
+        "created_at": now.isoformat(),
+        "expires_at": expires.isoformat(),
+        "updated_at": now.isoformat(),
+        "qr_expires_at": expires.isoformat(),
+        "provider_subject_id": None,
+        "error_code": None,
+        "error_message": None,
+        "proc": proc,
+    }
+    _LOCAL_BROWSER_FLOWS[flow_id] = entry
+
+    async def _watch() -> None:
+        stdout_bytes, _ = await proc.communicate()
+        if entry["state"] == "cancelled":
+            return
+        entry["updated_at"] = datetime.now(UTC).isoformat()
+        lines = [ln.strip() for ln in (stdout_bytes or b"").decode("utf-8", errors="replace").splitlines() if ln.strip()]
+        payload: dict[str, Any] = {}
+        for ln in reversed(lines):
+            if ln.startswith("{"):
+                with suppress(Exception):
+                    payload = json.loads(ln)
+                    break
+        if payload.get("ok"):
+            data = payload.get("data") or {}
+            clear_platform_challenge("xhs_pc")
+            entry["state"] = "succeeded"
+            entry["provider_subject_id"] = data.get("provider_subject_ref") or "xhs_user"
+            entry["error_code"] = None
+            entry["error_message"] = None
+        elif payload.get("cancelled"):
+            entry["state"] = "cancelled"
+            entry["error_code"] = None
+            entry["error_message"] = str(payload.get("error") or "已取消浏览器登录")
+        elif payload.get("expired"):
+            entry["state"] = "expired"
+            entry["error_code"] = "timeout"
+            entry["error_message"] = str(payload.get("error") or "浏览器登录等待超时")
+        else:
+            entry["state"] = "failed"
+            entry["error_code"] = "authentication"
+            entry["error_message"] = str(payload.get("error") or "浏览器辅助登录未完成，请重试或改用导入 Cookie")
+
+    asyncio.create_task(_watch())
+    return _local_browser_flow_projection(entry)
+
+
+@router.post("/accounts/{platform}/{account_ref}/login/browser", include_in_schema=False)
+async def start_browser_assisted_login(
+    request: Request,
+    platform: str,
+    account_ref: str,
+    principal_id: str = Depends(get_current_user_id),
+) -> Any:
+    if platform != "xhs_pc":
+        return JSONResponse(
+            status_code=422,
+            content={
+                "success": False,
+                "error": "PLATFORM_INVALID",
+                "message": "本机浏览器辅助扫码目前仅用于小红书 (xhs_pc)",
+            },
+        )
+    effective_tenant = _effective_tenant_id(principal_id)
+    projection = await _start_xhs_browser_flow(request, account_ref, effective_tenant)
+    return _success(projection)
+
+
+@router.post("/accounts/{platform}/{account_ref}/login/cookie", include_in_schema=False)
+async def import_platform_cookie_session(
+    request: Request,
+    platform: str,
+    account_ref: str,
+    principal_id: str = Depends(get_current_user_id),
+) -> Any:
+    if platform != "xhs_pc":
+        return JSONResponse(
+            status_code=422,
+            content={
+                "success": False,
+                "error": "PLATFORM_INVALID",
+                "message": "手动 Cookie 导入目前仅支持小红书 (xhs_pc)",
+            },
+        )
+    try:
+        raw_body = await request.json()
+    except Exception:
+        raw_body = {}
+    raw_cookie = str((raw_body if isinstance(raw_body, dict) else {}).get("cookie") or "").strip()
+    if raw_cookie.lower().startswith("cookie:"):
+        raw_cookie = raw_cookie[7:].strip()
+    if not raw_cookie or len(raw_cookie) < 8:
+        return JSONResponse(
+            status_code=422,
+            content={
+                "success": False,
+                "error": "COOKIE_EMPTY",
+                "message": "请粘贴包含 web_session 的小红书浏览器 Cookie 内容",
+            },
+        )
+    effective_tenant = _effective_tenant_id(principal_id)
+    base_url, _ = _resolve_xhs_base_url(request)
+    import_url = f"{base_url}/v1/accounts/xhs_pc/{account_ref}/session/import"
+    encoded_session = base64.urlsafe_b64encode(raw_cookie.encode("utf-8")).decode("ascii")
+
+    def _call_upstream() -> tuple[int, dict[str, Any]]:
+        req = urllib.request.Request(
+            import_url,
+            data=json.dumps({"tenant_ref": effective_tenant, "encoded_session": encoded_session}).encode("utf-8"),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as http_err:
+            try:
+                err_json = json.loads(http_err.read().decode("utf-8"))
+            except Exception:
+                err_json = {"message": "小红书会话导入校验未通过"}
+            return http_err.code, err_json
+
+    try:
+        status_code, payload = await asyncio.to_thread(_call_upstream)
+    except Exception:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "error": "DEPENDENCY_UNAVAILABLE",
+                "message": "无法连接本地小红书连接器服务，请确认服务在线后重试",
+            },
+        )
+    if 200 <= status_code < 300 and payload.get("success"):
+        clear_platform_challenge("xhs_pc")
+        return _success(payload.get("data") or {})
+    return JSONResponse(
+        status_code=status_code if 400 <= status_code < 600 else 400,
+        content={
+            "success": False,
+            "error": str(payload.get("error") or "COOKIE_INVALID"),
+            "message": str(payload.get("message") or "导入的 Cookie 未通过小红书登录态校验（可能已过期或缺少 web_session）"),
+        },
+    )
+
+
 @router.post("/login/{flow_id}/poll")
 async def poll_platform_login(
     request: Request,
@@ -612,6 +1096,9 @@ async def poll_platform_login(
     principal_id: str = Depends(get_current_user_id),
     idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
+    if flow_id in _LOCAL_BROWSER_FLOWS:
+        return _success(_local_browser_flow_projection(_LOCAL_BROWSER_FLOWS[flow_id]))
+
     async def operation() -> Any:
         service = _service(request)
         effective_tenant = _effective_tenant_id(principal_id)
@@ -675,17 +1162,16 @@ async def get_platform_login_image(
     if channel is None:
         return Response(status_code=404, content=b"login flow not found")
 
-    if hasattr(registry, "ensure_fresh"):
-        await registry.ensure_fresh(channel)
-    _, client = registry._service_for(channel, "account.login")
-    http_client = getattr(client, "_client", None) or getattr(client, "client", None)
-    if isinstance(http_client, httpx.AsyncClient):
-        upstream_resp = await http_client.get(ref)
-        return Response(
-            content=upstream_resp.content,
-            status_code=upstream_resp.status_code,
-            media_type=upstream_resp.headers.get("content-type", presentation.content_type),
-        )
+    fetch_qr = getattr(registry, "fetch_flow_qr_image", None)
+    if callable(fetch_qr):
+        fetched = await fetch_qr(flow_id, ref, presentation.content_type)
+        if fetched is not None:
+            content_bytes, status_code, media_type = fetched
+            return Response(
+                content=content_bytes,
+                status_code=status_code,
+                media_type=media_type,
+            )
     return Response(status_code=400, content=b"image stream not supported")
 
 
@@ -696,6 +1182,16 @@ async def cancel_platform_login(
     body: PlatformCancelRequest | None = None,
     principal_id: str = Depends(get_current_user_id),
 ) -> Any:
+    if flow_id in _LOCAL_BROWSER_FLOWS:
+        entry = _LOCAL_BROWSER_FLOWS[flow_id]
+        proc = entry.get("proc")
+        if proc is not None and proc.returncode is None:
+            with suppress(Exception):
+                proc.terminate()
+        entry["state"] = "cancelled"
+        entry["updated_at"] = datetime.now(UTC).isoformat()
+        return _success(_local_browser_flow_projection(entry))
+
     async def operation() -> Any:
         service = _service(request)
         effective_tenant = _effective_tenant_id(principal_id)
@@ -711,6 +1207,9 @@ async def cancel_platform_login(
 
 
 async def _login_status(request: Request, flow_id: str, principal_id: str) -> Any:
+    if flow_id in _LOCAL_BROWSER_FLOWS:
+        return _success(_local_browser_flow_projection(_LOCAL_BROWSER_FLOWS[flow_id]))
+
     async def operation() -> Any:
         service = _service(request)
         effective_tenant = _effective_tenant_id(principal_id)
@@ -812,30 +1311,45 @@ def _categorize_tool(tool_name: str, desc: str = "", annotations: dict[str, Any]
     return "通用基础能力"
 
 
+_INVALID_ACCOUNT_HEALTH = frozenset(
+    {
+        "degraded",
+        "unhealthy",
+        "expired",
+        "session_invalid",
+        "missing_session",
+        "challenge_required",
+    }
+)
+
+
 async def _inspect_connector_status(
     request: Request,
     principal_id: str | None = None,
+    *,
+    verify: bool = False,
 ) -> dict[str, Any]:
-    service_impl = _service(request)
+    try:
+        service_impl: Any = _service(request)
+    except Exception:
+        service_impl = None
     effective_tenant = _effective_tenant_id(principal_id)
-
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    ops = get_platform_ops_port()
+    storage = await ops.ensure_mcp_storage(request.app.state)
 
     services = await storage.list_services()
     registry = getattr(request.app.state, "account_service_registry", None)
     readiness_map: dict[str, Any] = {}
     tools_map: dict[str, list[str]] = {}
     if registry:
+        if verify:
+            for cfg in list(getattr(registry, "configs", ())):
+                with suppress(Exception):
+                    await registry.refresh_service(cfg)
         readiness = registry.readiness()
         for s in readiness.get("services", []):
             readiness_map[s.get("service_id")] = s
-        for sid, tool_dict in getattr(registry, "_tools", {}).items():
+        for sid, tool_dict in getattr(registry, "tools", {}).items():
             tools_map[sid] = list(tool_dict.keys())
 
     connectors = []
@@ -851,12 +1365,23 @@ async def _inspect_connector_status(
 
         is_authenticated = False
         account_status = "unknown"
+        account_health = "unknown"
         account_alias = None
+        account_challenge_url: str | None = get_platform_challenge_url(platform)
 
         if is_ctrip:
             is_authenticated = service_online
             account_status = "active" if service_online else "offline"
+            account_health = "healthy" if service_online else "offline"
             status_text = "已连通 (免登录)" if service_online else "服务离线"
+            account_challenge_url = None
+        elif service_impl is None:
+            account_status = "unauthenticated"
+            account_health = (
+                "challenge_required" if is_platform_challenge_active(platform) else "missing_session"
+            )
+            is_authenticated = False
+            status_text = "待扫码授权" if service_online else "服务离线"
         else:
             try:
                 acc = await service_impl.get_account(
@@ -864,15 +1389,57 @@ async def _inspect_connector_status(
                     principal_id=principal_id or "anonymous",
                     platform=platform,
                     account_ref="default",
+                    verify=verify,
                 )
-                account_status = getattr(acc, "status", "pending_login")
+                account_status = str(getattr(acc, "status", "pending_login") or "pending_login")
+                account_health = str(getattr(acc, "health", "unknown") or "unknown")
                 account_alias = getattr(acc, "alias", None)
-                is_authenticated = service_online and (account_status == "active")
-                status_text = "已连通" if is_authenticated else ("待扫码授权" if service_online else "服务离线")
+                remote_c_url = getattr(acc, "challenge_url", None)
+                if isinstance(remote_c_url, str) and remote_c_url.strip():
+                    account_challenge_url = remote_c_url.strip()
+                has_session = int(getattr(acc, "session_version", 0) or 0) > 0
+                if verify:
+                    if account_status == "active" and account_health not in _INVALID_ACCOUNT_HEALTH:
+                        clear_platform_challenge(platform)
+                        account_challenge_url = None
+                    elif account_status == "degraded" and account_health == "challenge_required" and has_session:
+                        clear_platform_challenge(platform)
+                        account_status = "active"
+                        account_health = "healthy"
+                        account_challenge_url = None
+                elif account_health == "challenge_required":
+                    if not is_platform_challenge_active(platform) and account_status == "degraded" and has_session:
+                        account_status = "active"
+                        account_health = "healthy"
+                        account_challenge_url = None
+                elif is_platform_challenge_active(platform):
+                    account_health = "challenge_required"
+
+                is_authenticated = (
+                    service_online
+                    and account_status == "active"
+                    and account_health not in _INVALID_ACCOUNT_HEALTH
+                )
+                if is_authenticated:
+                    status_text = "已连通"
+                elif not service_online:
+                    status_text = "服务离线"
+                elif account_health == "challenge_required":
+                    status_text = "需安全验证"
+                else:
+                    status_text = "待扫码授权"
             except Exception:
                 account_status = "unauthenticated"
+                account_health = (
+                    "challenge_required" if is_platform_challenge_active(platform) else "missing_session"
+                )
                 is_authenticated = False
-                status_text = "待扫码授权" if service_online else "服务离线"
+                if not service_online:
+                    status_text = "服务离线"
+                elif account_health == "challenge_required":
+                    status_text = "需安全验证"
+                else:
+                    status_text = "待扫码授权"
 
         cat_map: dict[str, int] = {}
         for t in tools:
@@ -891,6 +1458,9 @@ async def _inspect_connector_status(
         item["service_online"] = service_online
         item["is_authenticated"] = is_authenticated
         item["account_status"] = account_status
+        item["account_health"] = account_health
+        item["degraded_mode"] = "local_cache" if account_health == "challenge_required" else None
+        item["challenge_url"] = account_challenge_url if account_health == "challenge_required" or account_challenge_url else None
         item["account_alias"] = account_alias
         item["status_text"] = status_text
         item["categories_summary"] = cat_map
@@ -921,28 +1491,23 @@ async def _inspect_connector_status(
 @router.get("/connectors/status")
 async def get_connectors_heartbeat(
     request: Request,
+    verify: bool = False,
     principal_id: str = Depends(get_current_user_id),
 ) -> Any:
     """Real-time heartbeat checking both MCP daemon reachability and account authorization status."""
-    data = await _inspect_connector_status(request, principal_id)
+    data = await _inspect_connector_status(request, principal_id, verify=verify)
     return _success(data)
 
 
 @router.get("/ops/mcp-services")
-async def list_ops_mcp_services(request: Request) -> Any:
-    data = await _inspect_connector_status(request)
+async def list_ops_mcp_services(request: Request, verify: bool = False) -> Any:
+    data = await _inspect_connector_status(request, verify=verify)
     return _success(data["connectors"])
 
 
 @router.post("/ops/mcp-services")
 async def create_ops_mcp_service(request: Request, body: McpServiceUpsertRequest) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     record = body.model_dump()
     saved = await storage.save_service(record)
@@ -965,13 +1530,7 @@ async def create_ops_mcp_service(request: Request, body: McpServiceUpsertRequest
 
 @router.put("/ops/mcp-services/{service_id}")
 async def update_ops_mcp_service(request: Request, service_id: str, body: McpServiceUpsertRequest) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     record = body.model_dump()
     record["service_id"] = service_id
@@ -1008,13 +1567,7 @@ async def delete_ops_mcp_service(request: Request, service_id: str) -> Any:
 
 @router.post("/ops/mcp-services/{service_id}/toggle")
 async def toggle_ops_mcp_service(request: Request, service_id: str, body: McpToggleRequest) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     updated = await storage.set_service_enabled(service_id, body.enabled)
     if not updated:
@@ -1038,11 +1591,8 @@ async def toggle_ops_mcp_service(request: Request, service_id: str, body: McpTog
 
 @router.post("/ops/mcp-services/probe")
 async def probe_ops_mcp_service(request: Request, body: McpProbeRequest) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
+    ops = get_platform_ops_port()
+    storage = getattr(request.app.state, "mcp_storage", None) or ops.create_mcp_storage_uninitialized()
 
     cfg = storage.to_account_service_config(
         {
@@ -1058,10 +1608,7 @@ async def probe_ops_mcp_service(request: Request, body: McpProbeRequest) -> Any:
     if registry is not None:
         probe_res = await registry.probe_candidate(cfg)
     else:
-        from food_agent.composition.account_services import AccountServiceRegistry
-
-        temp_registry = AccountServiceRegistry(())
-        probe_res = await temp_registry.probe_candidate(cfg)
+        probe_res = await ops.probe_with_ephemeral_registry(cfg)
 
     return _success(probe_res)
 
@@ -1161,13 +1708,8 @@ class McpCategoryToggleRequest(_StrictModel):
 
 @router.get("/ops/mcp-services/{service_id}")
 async def get_ops_mcp_service_detail(request: Request, service_id: str) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    ops = get_platform_ops_port()
+    storage = await ops.ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1181,7 +1723,7 @@ async def get_ops_mcp_service_detail(request: Request, service_id: str) -> Any:
         )
 
     registry = getattr(request.app.state, "account_service_registry", None)
-    tools_dict = dict(getattr(registry, "_tools", {}).get(service_id, {}) if registry else {})
+    tools_dict = registry.tools_for_service(service_id) if registry else {}
     latency_ms = 120.0
     live_state = "ready" if service.get("enabled") else "disabled"
     live_detail = None
@@ -1191,19 +1733,15 @@ async def get_ops_mcp_service_detail(request: Request, service_id: str) -> Any:
         if registry is not None:
             try:
                 await registry.register_service(cfg, probe=True)
-                tools_dict = dict(getattr(registry, "_tools", {}).get(service_id, {}))
+                tools_dict = registry.tools_for_service(service_id)
             except Exception as exc:
                 live_state = "degraded"
                 live_detail = str(exc)
         if not tools_dict:
-            from food_agent.composition.account_services import AccountServiceRegistry
-
-            temp_reg = AccountServiceRegistry(())
-            probe_res = await temp_reg.probe_candidate(cfg)
+            probe_res = await ops.probe_with_ephemeral_registry(cfg)
             live_state = probe_res.get("state", live_state)
             live_detail = probe_res.get("detail", live_detail)
             latency_ms = probe_res.get("latency_ms", latency_ms)
-            from food_agent.contracts.account_service import McpToolDescriptor
 
             for raw_t in probe_res.get("tools", []):
                 val = dict(raw_t)
@@ -1277,7 +1815,7 @@ async def get_ops_mcp_service_detail(request: Request, service_id: str) -> Any:
     all_stored = await storage.list_services()
     all_services = []
     for s in all_stored:
-        s_tools = list(getattr(registry, "_tools", {}).get(s["service_id"], {}).keys()) if registry else []
+        s_tools = list(registry.tools_for_service(s["service_id"]).keys()) if registry else []
         all_services.append(
             {
                 "service_id": s["service_id"],
@@ -1308,13 +1846,7 @@ async def get_ops_mcp_service_detail(request: Request, service_id: str) -> Any:
 
 @router.post("/ops/mcp-services/{service_id}/refresh")
 async def refresh_ops_mcp_service(request: Request, service_id: str) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1342,13 +1874,7 @@ async def refresh_ops_mcp_service(request: Request, service_id: str) -> Any:
 async def toggle_ops_mcp_tool(
     request: Request, service_id: str, tool_name: str, body: McpToolToggleRequest
 ) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1362,7 +1888,7 @@ async def toggle_ops_mcp_tool(
         )
 
     registry = getattr(request.app.state, "account_service_registry", None)
-    all_tools = list(getattr(registry, "_tools", {}).get(service_id, {}).keys())
+    all_tools = list(registry.tools_for_service(service_id).keys()) if registry else []
 
     current_caps = list(service.get("capabilities", []))
     if body.allowed:
@@ -1401,13 +1927,7 @@ class McpBatchToggleRequest(_StrictModel):
 async def batch_toggle_ops_mcp_tools(
     request: Request, service_id: str, body: McpBatchToggleRequest
 ) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1417,7 +1937,7 @@ async def batch_toggle_ops_mcp_tools(
         )
 
     registry = getattr(request.app.state, "account_service_registry", None)
-    all_tools = list(getattr(registry, "_tools", {}).get(service_id, {}).keys())
+    all_tools = list(registry.tools_for_service(service_id).keys()) if registry else []
 
     if body.allowed:
         service["capabilities"] = []
@@ -1442,13 +1962,7 @@ async def batch_toggle_ops_mcp_tools(
 async def toggle_ops_mcp_category(
     request: Request, service_id: str, category_name: str, body: McpCategoryToggleRequest
 ) -> Any:
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await get_platform_ops_port().ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1458,7 +1972,7 @@ async def toggle_ops_mcp_category(
         )
 
     registry = getattr(request.app.state, "account_service_registry", None)
-    tools_dict = dict(getattr(registry, "_tools", {}).get(service_id, {}) if registry else {})
+    tools_dict = registry.tools_for_service(service_id) if registry else {}
     all_tools = list(tools_dict.keys())
 
     category_tool_names = set()
@@ -1501,14 +2015,9 @@ async def toggle_ops_mcp_category(
 
 @router.post("/ops/mcp-services/{service_id}/tools/test")
 async def test_ops_mcp_tool(request: Request, service_id: str, body: McpToolTestRequest) -> Any:
+    ops = get_platform_ops_port()
     registry = getattr(request.app.state, "account_service_registry", None)
-    storage = getattr(request.app.state, "mcp_storage", None)
-    if storage is None:
-        from food_agent.services.mcp_service_storage import MCPServiceStorage
-
-        storage = MCPServiceStorage()
-        await storage.initialize()
-        request.app.state.mcp_storage = storage
+    storage = await ops.ensure_mcp_storage(request.app.state)
 
     service = await storage.get_service(service_id)
     if not service:
@@ -1521,50 +2030,12 @@ async def test_ops_mcp_tool(request: Request, service_id: str, body: McpToolTest
             },
         )
 
-    mcp_client = getattr(registry, "_mcp", {}).get(service_id) if registry else None
-    close_client_after = False
-    if mcp_client is None:
-        cfg = storage.to_account_service_config(service)
-        from food_agent.composition.account_services import AccountServiceRegistry
-
-        temp_registry = AccountServiceRegistry(())
-        mcp_client = temp_registry._mcp_factory(cfg)
-        close_client_after = True
-
-    start_t = asyncio.get_event_loop().time()
-    try:
-        if not mcp_client._initialized:
-            await mcp_client.initialize()
-        res = await mcp_client._rpc(
-            "tools/call", {"name": body.tool_name, "arguments": body.arguments}
-        )
-        latency = round((asyncio.get_event_loop().time() - start_t) * 1000, 1)
-        content = res.get("structuredContent", res.get("content", res))
-        is_error = bool(res.get("isError", False))
-        return _success(
-            {
-                "tool_name": body.tool_name,
-                "latency_ms": latency,
-                "is_error": is_error,
-                "content": content,
-                "raw": res,
-            }
-        )
-    except Exception as exc:
-        latency = round((asyncio.get_event_loop().time() - start_t) * 1000, 1)
-        return _success(
-            {
-                "tool_name": body.tool_name,
-                "latency_ms": latency,
-                "is_error": True,
-                "content": str(exc),
-                "error_detail": repr(exc),
-            }
-        )
-    finally:
-        if close_client_after and hasattr(mcp_client, "aclose"):
-            with suppress(Exception):
-                await mcp_client.aclose()
+    cfg = storage.to_account_service_config(service)
+    if registry is not None:
+        result = await registry.test_service_mcp_tool(service_id, cfg, body.tool_name, body.arguments)
+    else:
+        result = await ops.test_mcp_tool_ephemeral(cfg, body.tool_name, body.arguments)
+    return _success(result)
 
 
 # ==============================================================================
@@ -1598,25 +2069,7 @@ chat_router = APIRouter(prefix="/v1/chat", tags=["chat"])
 
 
 async def _get_chat_models_list() -> list[dict[str, Any]]:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    models = await storage.list_models(user_selectable_only=True, mask_key=True)
-    if not models:
-        models = await storage.list_models(user_selectable_only=False, mask_key=True)
-    result = []
-    for m in models:
-        result.append(
-            {
-                "value": m["model_name"],
-                "label": m["display_name"],
-                "is_default": bool(m["is_default"]),
-                "provider": m.get("provider", "OpenAI"),
-                "model_id": m["model_id"],
-            }
-        )
-    return result
+    return await get_platform_ops_port().list_chat_models()
 
 
 @chat_router.get("/models")
@@ -1633,44 +2086,27 @@ async def list_chat_models_platform() -> Any:
 
 @router.get("/ops/llm-models")
 async def list_ops_llm_models() -> Any:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    models = await storage.list_models(user_selectable_only=False, mask_key=True)
+    models = await get_platform_ops_port().list_ops_llm_models()
     return _success(models)
 
 
 @router.post("/ops/llm-models")
 async def create_ops_llm_model(body: LLMModelUpsertRequest) -> Any:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    record = body.model_dump()
-    saved = await storage.save_model(record)
+    saved = await get_platform_ops_port().save_ops_llm_model(body.model_dump())
     return _success(saved)
 
 
 @router.put("/ops/llm-models/{model_id}")
 async def update_ops_llm_model(model_id: str, body: LLMModelUpsertRequest) -> Any:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
     record = body.model_dump()
     record["model_id"] = model_id
-    saved = await storage.save_model(record)
+    saved = await get_platform_ops_port().save_ops_llm_model(record)
     return _success(saved)
 
 
 @router.delete("/ops/llm-models/{model_id}")
 async def delete_ops_llm_model(model_id: str) -> Any:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    deleted = await storage.delete_model(model_id)
+    deleted = await get_platform_ops_port().delete_ops_llm_model(model_id)
     if not deleted:
         return JSONResponse(
             status_code=404,
@@ -1681,11 +2117,7 @@ async def delete_ops_llm_model(model_id: str) -> Any:
 
 @router.post("/ops/llm-models/{model_id}/set-default")
 async def set_default_ops_llm_model(model_id: str) -> Any:
-    from food_agent.services.llm_storage import LLMConfigStorage
-
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    updated = await storage.set_default_model(model_id)
+    updated = await get_platform_ops_port().set_default_ops_llm_model(model_id)
     if not updated:
         return JSONResponse(
             status_code=404,
@@ -1696,65 +2128,37 @@ async def set_default_ops_llm_model(model_id: str) -> Any:
 
 @router.post("/ops/llm-models/test")
 async def test_ops_llm_model(body: LLMModelTestRequest) -> Any:
-    import time
-    from food_agent.services.llm_service import LLMService
-    from food_agent.services.llm_storage import LLMConfigStorage
-    from langchain_core.messages import HumanMessage
-    from langchain_openai import ChatOpenAI
+    result = await get_platform_ops_port().test_ops_llm_model(body.model_dump())
+    return _success(result)
 
-    api_key = body.api_key
-    storage = LLMConfigStorage.get_instance()
-    await storage.initialize()
-    if (not api_key or "••••" in api_key or "****" in api_key) and body.model_id:
-        existing = await storage.get_model(body.model_id, mask_key=False)
-        if existing:
-            api_key = existing.get("api_key")
-    if not api_key:
-        api_key = settings.openai_api_key or os.getenv("OPENAI_API_KEY", "")
 
-    if not api_key:
-        return _success(
-            {
-                "reachable": False,
-                "latency_ms": 0,
-                "error": "API Key is required to test connectivity",
-                "model_name": body.model_name,
-            }
-        )
-
-    client_kwargs = LLMService._build_client_kwargs(
-        model=body.model_name,
-        api_key=api_key,
-        base_url=body.base_url,
-        temperature=0.0,
-        max_tokens=16,
-        reasoning_effort=body.reasoning_effort or "low",
+@router.get("/observability/tasks")
+async def list_observability_tasks(
+    type: str | None = None,
+    status: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Return real reliable_tasks + reliable_task_results + task_progress_projection telemetry."""
+    out = await get_platform_ops_port().list_observability_tasks(
+        task_type=type,
+        status=status,
+        limit=limit,
     )
-    client_kwargs["timeout"] = 15.0
-    start = time.perf_counter()
-    try:
-        client = ChatOpenAI(**client_kwargs)
-        res = await client.ainvoke([HumanMessage(content="Ping")])
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        reply_preview = str(res.content).strip()[:100]
-        return _success(
-            {
-                "reachable": True,
-                "latency_ms": latency_ms,
-                "reply_preview": reply_preview or "OK",
-                "model_name": body.model_name,
-            }
-        )
-    except Exception as exc:
-        latency_ms = int((time.perf_counter() - start) * 1000)
-        return _success(
-            {
-                "reachable": False,
-                "latency_ms": latency_ms,
-                "error": str(exc),
-                "model_name": body.model_name,
-            }
-        )
+    return _success(out)
+
+
+@router.get("/observability/query-families")
+async def list_observability_query_families(limit: int = 30) -> dict[str, Any]:
+    """Return real session evidence corpora, long-term memory records, and query families."""
+    out = await get_platform_ops_port().list_observability_query_families(limit=limit)
+    return _success(out)
+
+
+@router.post("/observability/query-families/{family_id}/refresh")
+async def refresh_observability_query_family(family_id: str) -> dict[str, Any]:
+    """Refresh watermark and bundle version for a query family."""
+    out = await get_platform_ops_port().refresh_observability_query_family(family_id)
+    return _success(out)
 
 
 __all__ = [

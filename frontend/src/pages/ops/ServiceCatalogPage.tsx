@@ -33,6 +33,7 @@ import {
   ApiOutlined,
 } from '@ant-design/icons'
 import { useToast } from '../../context/ToastContext'
+import { getDefaultHeaders, resolveApiUrl } from '../../shared/api/config'
 
 interface ServiceRecord {
   serviceId: string
@@ -49,6 +50,10 @@ interface ServiceRecord {
   allowedTools: number
   accountCount: number
   status: 'ready' | 'degraded' | 'unavailable' | 'disabled'
+  accountHealth?: string
+  accountStatus?: string
+  statusText?: string
+  isAuthenticated?: boolean
   p95Latency: number
   lastRefreshed: string
   toolsList?: string[]
@@ -73,7 +78,9 @@ export function ServiceCatalogPage() {
     setLoading(true)
     try {
       // 1. Fetch from persistent database ops endpoint
-      const res = await fetch('/v1/platform/ops/mcp-services')
+      const res = await fetch(resolveApiUrl('/v1/platform/ops/mcp-services'), {
+        headers: getDefaultHeaders(),
+      })
       if (res.ok) {
         const json = await res.json()
         const backendServices = json?.data
@@ -89,13 +96,23 @@ export function ServiceCatalogPage() {
                   ? '大众点评商户事实增强服务'
                   : `数据服务 (${s.service_id})`)
 
+            const isCtrip =
+              s.service_id === 'xiecheng' ||
+              s.channels?.includes('ctrip') ||
+              String(displayName).includes('携程')
+            const isChallenge = s.account_health === 'challenge_required'
+            const isAccountDegraded =
+              isChallenge ||
+              s.account_status === 'degraded' ||
+              (s.live_state === 'ready' && !isCtrip && s.is_authenticated === false)
+
             let status: ServiceRecord['status'] = 'unavailable'
             if (!s.enabled) {
               status = 'disabled'
+            } else if (isAccountDegraded || s.live_state === 'degraded') {
+              status = 'degraded'
             } else if (s.live_state === 'ready') {
               status = 'ready'
-            } else if (s.live_state === 'degraded') {
-              status = 'degraded'
             }
 
             const toolsCount = s.tools_count ?? (s.discovered_tools?.length || 0)
@@ -115,6 +132,10 @@ export function ServiceCatalogPage() {
               allowedTools: toolsCount,
               accountCount: 1,
               status,
+              accountHealth: s.account_health,
+              accountStatus: s.account_status,
+              statusText: s.status_text,
+              isAuthenticated: s.is_authenticated,
               p95Latency: s.latency_ms || 120,
               lastRefreshed: s.updated_at
                 ? new Date(s.updated_at).toLocaleTimeString()
@@ -397,7 +418,7 @@ export function ServiceCatalogPage() {
       key: 'tools',
       width: 140,
       render: (_: any, record: ServiceRecord) => (
-        <Space direction="vertical" size={2}>
+        <Space orientation="vertical" size={2}>
           <Space>
             <Typography.Text strong>
               {record.allowedTools} 放行
@@ -418,8 +439,15 @@ export function ServiceCatalogPage() {
       title: '健康状态',
       dataIndex: 'status',
       key: 'status',
-      width: 95,
-      render: (status: ServiceRecord['status']) => {
+      width: 150,
+      render: (status: ServiceRecord['status'], record: ServiceRecord) => {
+        if (record.accountHealth === 'challenge_required') {
+          return (
+            <Tag icon={<WarningOutlined />} color="warning">
+              需验证 / 本地缓存降级
+            </Tag>
+          )
+        }
         if (status === 'ready') {
           return (
             <Tag icon={<CheckCircleOutlined />} color="success">
@@ -430,7 +458,7 @@ export function ServiceCatalogPage() {
         if (status === 'degraded') {
           return (
             <Tag icon={<WarningOutlined />} color="warning">
-              DEGRADED
+              {record.statusText || 'DEGRADED'}
             </Tag>
           )
         }
@@ -509,7 +537,7 @@ export function ServiceCatalogPage() {
   ]
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="large" style={{ width: '100%' }}>
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
         <div>
@@ -560,7 +588,7 @@ export function ServiceCatalogPage() {
         okText="保存并即时生效"
         cancelText="取消"
         width={650}
-        destroyOnClose
+        destroyOnHidden
       >
         <Form form={form} layout="vertical" style={{ marginTop: 16 }}>
           <Form.Item
@@ -670,7 +698,7 @@ export function ServiceCatalogPage() {
                   <Alert
                     type="success"
                     showIcon
-                    message={`连通成功！延迟: ${probeResult.latency_ms}ms`}
+                    title={`连通成功！延迟: ${probeResult.latency_ms}ms`}
                     description={
                       <div>
                         <div>发现 {probeResult.tools?.length || 0} 个暴露的 MCP 工具:</div>
@@ -688,7 +716,7 @@ export function ServiceCatalogPage() {
                   <Alert
                     type="warning"
                     showIcon
-                    message="探测未就绪或无法握手"
+                    title="探测未就绪或无法握手"
                     description={
                       probeResult.detail ||
                       '请确认你的独立微服务（如大众点评或小红书服务）已启动并监听在指定端口。'
@@ -713,10 +741,10 @@ export function ServiceCatalogPage() {
         ]}
         width={720}
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%', marginTop: 8 }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%', marginTop: 8 }}>
           <Alert
             type="info"
-            message="数据源微服务架构解耦说明"
+            title="数据源微服务架构解耦说明"
             description="Food Agent 主系统已实现全面解耦，无需在主系统代码中编写爬虫逆向代码。现在支持通过本管理后台在线添加任意实现了 MCP 契约的微服务，配置将持久化保存在数据库中，并即时生效。"
           />
 
@@ -756,7 +784,7 @@ export function ServiceCatalogPage() {
           <Alert
             type="warning"
             showIcon
-            message="安全红线拦截"
+            title="安全红线拦截"
             description="网关严禁接收或返回 cookie、token 等明文敏感字段，微服务内部自行管理会话，对外仅交互不透明引用标识。"
           />
         </Space>

@@ -118,9 +118,9 @@ class McpAccountLoginAdapter:
         return account
 
     async def _find_tool(self, *patterns: str) -> str | None:
-        if not getattr(self._mcp, "_initialized", False):
+        if not self._mcp.is_initialized:
             await self._mcp.initialize()
-        raw_list = await self._mcp._rpc("tools/list", {})
+        raw_list = await self._mcp.rpc_call("tools/list", {})
         raw_tools = raw_list.get("tools", [])
         names = [t.get("name", "") for t in raw_tools if isinstance(t, dict)]
         for pat in patterns:
@@ -130,14 +130,20 @@ class McpAccountLoginAdapter:
         return None
 
     async def account(
-        self, *, platform: PlatformChannel, account_ref: str, tenant_ref: str
+        self,
+        *,
+        platform: PlatformChannel,
+        account_ref: str,
+        tenant_ref: str,
+        verify: bool = False,
     ) -> RemoteAccountProjection:
+        del verify
         existing = self._accounts.get(account_ref)
         status = existing.status if existing else "active"
         try:
             status_tool = await self._find_tool("_login_status", "login_status")
             if status_tool:
-                raw = await self._mcp._rpc("tools/call", {"name": status_tool, "arguments": {}})
+                raw = await self._mcp.rpc_call("tools/call", {"name": status_tool, "arguments": {}})
                 text = ""
                 content_items = raw.get("content", [])
                 if isinstance(content_items, list) and content_items:
@@ -216,7 +222,7 @@ class McpAccountLoginAdapter:
                 capability="account.login",
             )
 
-        raw = await self._mcp._rpc("tools/call", {"name": start_tool, "arguments": {}})
+        raw = await self._mcp.rpc_call("tools/call", {"name": start_tool, "arguments": {}})
         text = ""
         content_items = raw.get("content", [])
         if isinstance(content_items, list) and content_items:
@@ -334,13 +340,13 @@ class McpAccountLoginAdapter:
 
             raw: Mapping[str, Any] = {}
             try:
-                raw = await self._mcp._rpc("tools/call", {"name": poll_tool, "arguments": args})
+                raw = await self._mcp.rpc_call("tools/call", {"name": poll_tool, "arguments": args})
             except Exception:
                 pass
 
             if not raw or raw.get("isError"):
                 try:
-                    raw = await self._mcp._rpc("tools/call", {"name": poll_tool, "arguments": {}})
+                    raw = await self._mcp.rpc_call("tools/call", {"name": poll_tool, "arguments": {}})
                 except Exception:
                     raw = {}
 
@@ -390,11 +396,11 @@ class McpAccountLoginAdapter:
             else:
                 flow["state"] = "waiting"
 
-        if flow["state"] != "authenticated":
+        elif flow["state"] != "authenticated":
             status_tool = await self._find_tool("_login_status", "login_status")
             if status_tool:
                 try:
-                    s_raw = await self._mcp._rpc("tools/call", {"name": status_tool, "arguments": {}})
+                    s_raw = await self._mcp.rpc_call("tools/call", {"name": status_tool, "arguments": {}})
                     s_text = ""
                     s_items = s_raw.get("content", [])
                     if isinstance(s_items, list) and s_items:
@@ -456,7 +462,7 @@ class McpAccountLoginAdapter:
         try:
             logout_tool = await self._find_tool("_login_logout", "login_logout")
             if logout_tool:
-                await self._mcp._rpc("tools/call", {"name": logout_tool, "arguments": {}})
+                await self._mcp.rpc_call("tools/call", {"name": logout_tool, "arguments": {}})
         except Exception:
             pass
 
@@ -583,6 +589,76 @@ class AccountServiceRegistry:
     @property
     def tools(self) -> Mapping[str, Mapping[str, McpToolDescriptor]]:
         return {key: dict(value) for key, value in self._tools.items()}
+
+    def tools_for_service(self, service_id: str) -> dict[str, McpToolDescriptor]:
+        """Return discovered MCP tools keyed by name for a configured service."""
+        return dict(self._tools.get(service_id, {}))
+
+    async def refresh_service(self, config: AccountServiceConfig) -> AccountServiceDescriptor | None:
+        """Publicly refresh one configured service descriptor."""
+        return await self._refresh_service(config)
+
+    async def fetch_flow_qr_image(
+        self,
+        flow_id: str,
+        ref: str,
+        default_content_type: str = "image/png",
+    ) -> tuple[bytes, int, str] | None:
+        """Fetch raw QR image bytes for an active login flow via its upstream client."""
+        channel = self.flow_platform(flow_id)
+        if channel is None:
+            return None
+        await self.ensure_fresh(channel)
+        _, client = self._service_for(channel, "account.login")
+        fetch_fn = getattr(client, "fetch_binary", None)
+        if callable(fetch_fn):
+            return await fetch_fn(ref, default_content_type)
+        return None
+
+    async def test_service_mcp_tool(
+        self,
+        service_id: str,
+        config: AccountServiceConfig,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """Invoke an MCP tool directly for Ops workbench diagnostics."""
+        mcp_client = self._mcp.get(service_id)
+        close_after = False
+        if mcp_client is None:
+            mcp_client = self._mcp_factory(config)
+            close_after = True
+        start_t = asyncio.get_event_loop().time()
+        try:
+            res = await mcp_client.rpc_call(
+                "tools/call",
+                {"name": tool_name, "arguments": dict(arguments)},
+            )
+            latency = round((asyncio.get_event_loop().time() - start_t) * 1000, 1)
+            content = res.get("structuredContent", res.get("content", res))
+            is_error = bool(res.get("isError", False))
+            return {
+                "tool_name": tool_name,
+                "latency_ms": latency,
+                "is_error": is_error,
+                "content": content,
+                "raw": res,
+            }
+        except Exception as exc:
+            latency = round((asyncio.get_event_loop().time() - start_t) * 1000, 1)
+            return {
+                "tool_name": tool_name,
+                "latency_ms": latency,
+                "is_error": True,
+                "content": str(exc),
+                "error_detail": repr(exc),
+            }
+        finally:
+            if close_after and hasattr(mcp_client, "aclose"):
+                try:
+                    await mcp_client.aclose()
+                except Exception:
+                    pass
 
     @staticmethod
     def _normalize_channel(platform: PlatformChannel | str) -> PlatformChannel:
@@ -1285,11 +1361,22 @@ class RemoteAccountServiceFacade:
         )
 
     async def get_account(
-        self, *, tenant_id: str, principal_id: str, platform: str, account_ref: str
+        self,
+        *,
+        tenant_id: str,
+        principal_id: str,
+        platform: str,
+        account_ref: str,
+        verify: bool = False,
     ) -> RemoteAccountProjection:
         channel = self._platform(platform)
         return await self._translate(
-            self.registry.account(platform=channel, account_ref=account_ref, tenant_ref=tenant_id)
+            self.registry.account(
+                platform=channel,
+                account_ref=account_ref,
+                tenant_ref=tenant_id,
+                verify=verify,
+            )
         )
 
     async def start_login(

@@ -314,7 +314,7 @@ async def build_reliable_runtime_bindings(
         TemporalWorkflowAdapter,
         create_redis_client,
     )
-    from food_agent.orchestrator import TemporalReliableResearchPolicy
+    from food_agent.orchestrator import ReliableTaskConfig, TemporalReliableResearchPolicy
 
     target = target_settings if target_settings is not None else TargetSettings()
     if not bool(getattr(target, "reliable_task_lifecycle", False)):
@@ -357,7 +357,14 @@ async def build_reliable_runtime_bindings(
         event_bus = RedisEventBusAdapter(redis_client, contract)
         task_store = PostgresReliableTaskStore(database.unit_of_work)
         projection_store = PostgresTaskProgressProjectionStore(database.unit_of_work)
-        policy = TemporalReliableResearchPolicy(workflow)
+        policy = TemporalReliableResearchPolicy(
+            workflow,
+            config=ReliableTaskConfig(
+                task_queue=queues.research,
+                activity_timeout_seconds=480,
+                retry_maximum_attempts=2,
+            ),
+        )
         return ReliableRuntimeBindings(
             database=database,
             workflow=workflow,
@@ -906,6 +913,7 @@ def build_composition_root(
         temperature=model_view.temperature,
         max_tokens=model_view.max_tokens,
         reasoning_effort=model_view.reasoning_effort,
+        prefer_dynamic_config=True,
     )
 
     def research_session() -> ManagedMcpToolSession:
@@ -925,12 +933,31 @@ def build_composition_root(
         # separate model roles, so management can tune/replace them without
         # coupling the investigation engine to an SDK.
         model_adapter = LegacyLLMProviderAdapter(configured_llm, model_view)
-        model_gateway = ProviderModelGateway(
+        base_gateway = ProviderModelGateway(
             {
                 "research_planner": model_adapter,
                 "research_critic": model_adapter,
             }
         )
+
+        class _FastStructuredModelGateway:
+            """Cap reasoning effort for structured Planner/Critic JSON calls on DeepSeek."""
+
+            async def generate(self, request: Any) -> Any:
+                active_name = configured_llm.active_model_name.casefold()
+                opts = dict(getattr(request, "provider_options", {}) or {})
+                if (
+                    "deepseek" in active_name
+                    and "reasoning_effort" not in opts
+                    and hasattr(request, "model_copy")
+                ):
+                    opts["reasoning_effort"] = "low"
+                    opts.setdefault("temperature", 0.1)
+                    opts.setdefault("max_tokens", 8192)
+                    request = request.model_copy(update={"provider_options": opts})
+                return await base_gateway.generate(request)
+
+        model_gateway = _FastStructuredModelGateway()
         return AdaptiveFoodResearchWorkflow(
             session_factory=research_session,
             planner=AdaptivePlanner(
@@ -958,6 +985,7 @@ def build_composition_root(
             temperature=view.temperature,
             max_tokens=view.max_tokens,
             reasoning_effort=view.reasoning_effort,
+            prefer_dynamic_config=True,
         )
         return LegacyLLMProviderAdapter(service, view)
 
@@ -1394,6 +1422,7 @@ def build_composition_root(
             contract_version="adaptive-investigation-agent/v1",
             factory=lambda: XHSFoodOrchestrator(
                 workflow=active_research_workflow,
+                llm_service=configured_llm,
             ),
             legacy=False,
         )

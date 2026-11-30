@@ -16,7 +16,7 @@ for _proxy_key in ("NO_PROXY", "no_proxy"):
     if _val and "::" in _val:
         os.environ[_proxy_key] = ",".join(p.strip() for p in _val.split(",") if "::" not in p and p.strip())
 
-from pydantic import Field, field_validator
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -86,13 +86,6 @@ class Settings(BaseSettings):
 
     # ---------- Logging ----------
     log_level: str = "INFO"
-
-    @field_validator("cors_origins", mode="before")
-    @classmethod
-    def _split_cors(cls, v):
-        if isinstance(v, str):
-            return [item.strip() for item in v.split(",") if item.strip()]
-        return v
 
     # ---------- Derived helpers ----------
     def resolved_redis_url(self) -> Optional[str]:

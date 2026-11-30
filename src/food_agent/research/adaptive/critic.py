@@ -177,6 +177,10 @@ def parse_critic_decision(value: Any) -> CriticDecision:
             "replan",
             "request_evidence",
         }
+    if not data.get("stop", False) and not data.get("replan_required", False) and not data.get("actions") and not data.get("additional_actions"):
+        # If the critic decides NOT to stop, it must request a replan so the planner
+        # can advance to the next round rather than exiting early.
+        data["replan_required"] = True
     data["raw_output"] = data.get("raw_output", payload)
     return CriticDecision.model_validate(data)
 
@@ -227,6 +231,8 @@ class AdaptiveCritic:
             instruction=(
                 "Critique the latest research observations. Identify unsupported "
                 "claims, new disputes, missing evidence, and whether to stop. "
+                "If research should continue to verify shops or disputes, set stop=false and "
+                "replan_required=true (or append actions). If research is complete, set stop=true. "
                 "For every finding, emit a concise statement and include its "
                 "evidence_refs when the observation supports it. Put the final "
                 "user-safe conclusion in reason and repeat the relevant refs in "

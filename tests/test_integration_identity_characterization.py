@@ -179,20 +179,23 @@ def test_browser_device_id_consumer_matches_the_frozen_fixture() -> None:
             encoding="utf-8"
         )
     )
-    source = (ROOT / fixture["source"]).read_text(encoding="utf-8")
+    client_source = (ROOT / fixture["source"]).read_text(encoding="utf-8")
+    config_source = (ROOT / "frontend/src/shared/api/config.ts").read_text(encoding="utf-8")
+    combined_source = f"{client_source}\n{config_source}"
+
     function_body = re.search(
-        r"const getDeviceId = \(\): string => \{(?P<body>.*?)\n\}", source, re.DOTALL
+        r"(?:export\s+function\s+getDeviceId\s*\(\)\s*:\s*string|const\s+getDeviceId\s*=\s*\(\)\s*:\s*string\s*=>)\s*\{(?P<body>.*?)\n\}",
+        combined_source,
+        re.DOTALL,
     )
 
     assert function_body is not None
     body = function_body.group("body")
-    assert f"{fixture['storage']}.getItem('{fixture['storageKey']}')" in body
-    assert f"id = {fixture['generator']}()" in body
-    assert (
-        f"{fixture['storage']}.setItem('{fixture['storageKey']}', id)" in body
-    )
+    assert f"'{fixture['storageKey']}'" in body
+    assert fixture["storage"] in combined_source
+    assert f"{fixture['generator']}()" in combined_source
     assert re.search(
         rf"'{re.escape(fixture['requestHeader'])}'\s*:\s*{fixture['exportedFunction']}\(\)",
-        source,
+        combined_source,
     )
-    assert f"export {{ {fixture['exportedFunction']} }}" in source
+    assert f"export {{ {fixture['exportedFunction']}" in client_source

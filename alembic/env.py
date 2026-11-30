@@ -28,8 +28,37 @@ target_metadata = (
 )
 
 
+def _resolve_sqlalchemy_url() -> str:
+    url = os.getenv("DATABASE_URL")
+    if not url and not os.getenv("POSTGRES_HOST"):
+        try:
+            from dotenv import load_dotenv
+
+            load_dotenv(override=False)
+            url = os.getenv("DATABASE_URL")
+        except Exception:
+            pass
+    if not url:
+        host = os.getenv("POSTGRES_HOST")
+        if host:
+            port = os.getenv("POSTGRES_PORT", "5432")
+            db = os.getenv("POSTGRES_DB", "postgres")
+            user = os.getenv("POSTGRES_USER", "postgres")
+            pw = os.getenv("POSTGRES_PASSWORD", "")
+            url = (
+                f"postgresql+asyncpg://{user}:{pw}@{host}:{port}/{db}"
+                if pw
+                else f"postgresql+asyncpg://{user}@{host}:{port}/{db}"
+            )
+    if not url:
+        url = config.get_main_option("sqlalchemy.url") or ""
+    if url.startswith("postgresql://"):
+        url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+    return url
+
+
 def run_migrations_offline() -> None:
-    url = os.getenv("DATABASE_URL", config.get_main_option("sqlalchemy.url"))
+    url = _resolve_sqlalchemy_url()
     context.configure(
         url=url,
         target_metadata=target_metadata,
@@ -49,9 +78,7 @@ def do_run_migrations(connection: Connection) -> None:
 
 async def run_async_migrations() -> None:
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = os.getenv(
-        "DATABASE_URL", configuration.get("sqlalchemy.url", "")
-    )
+    configuration["sqlalchemy.url"] = _resolve_sqlalchemy_url()
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",

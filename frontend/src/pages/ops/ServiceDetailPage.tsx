@@ -32,8 +32,10 @@ import {
   PlusOutlined,
   CheckOutlined,
   StopOutlined,
+  WarningOutlined,
 } from '@ant-design/icons'
 import { useToast } from '../../context/ToastContext'
+import { getDefaultHeaders, resolveApiUrl } from '../../shared/api/config'
 
 interface ToolItem {
   tool_name: string
@@ -63,6 +65,10 @@ interface ServiceDetail {
   enabled: boolean
   live_state: 'ready' | 'degraded' | 'disabled' | 'dependency-unavailable'
   live_detail?: string | null
+  account_health?: string
+  account_status?: string
+  status_text?: string
+  is_authenticated?: boolean
   latency_ms: number
   discovered_tools_count: number
   allowed_tools_count: number
@@ -105,11 +111,35 @@ export function ServiceDetailPage() {
     if (!serviceId) return
     if (!silent) setLoading(true)
     try {
-      const res = await fetch(`/v1/platform/ops/mcp-services/${serviceId}`)
-      if (res.ok) {
-        const json = await res.json()
+      const [detailRes, listRes] = await Promise.all([
+        fetch(resolveApiUrl(`/v1/platform/ops/mcp-services/${serviceId}`), {
+          headers: getDefaultHeaders(),
+        }),
+        fetch(resolveApiUrl('/v1/platform/ops/mcp-services'), {
+          headers: getDefaultHeaders(),
+        }).catch(() => null),
+      ])
+
+      let matchedSummary: any = null
+      if (listRes && listRes.ok) {
+        const listJson = await listRes.json().catch(() => null)
+        const connectors = Array.isArray(listJson?.data) ? listJson.data : []
+        matchedSummary = connectors.find((c: any) => c?.service_id === serviceId) || null
+      }
+
+      if (detailRes.ok) {
+        const json = await detailRes.json()
         if (json?.success && json?.data) {
-          setService(json.data.service)
+          setService({
+            ...json.data.service,
+            account_health:
+              json.data.service?.account_health ?? matchedSummary?.account_health,
+            account_status:
+              json.data.service?.account_status ?? matchedSummary?.account_status,
+            status_text: json.data.service?.status_text ?? matchedSummary?.status_text,
+            is_authenticated:
+              json.data.service?.is_authenticated ?? matchedSummary?.is_authenticated,
+          })
           setTools(json.data.tools || [])
           setAllServices(json.data.all_services || [])
           return
@@ -283,7 +313,7 @@ export function ServiceDetailPage() {
       key: 'tool_name',
       width: 280,
       render: (_: any, record: ToolItem) => (
-        <Space direction="vertical" size={2}>
+        <Space orientation="vertical" size={2}>
           <Typography.Text code strong style={{ fontSize: 13, color: '#0958d9' }}>
             {record.tool_name}
           </Typography.Text>
@@ -325,7 +355,7 @@ export function ServiceDetailPage() {
       key: 'schema_fields',
       width: 220,
       render: (_: any, record: ToolItem) => (
-        <Space direction="vertical" size={4} style={{ width: '100%' }}>
+        <Space orientation="vertical" size={4} style={{ width: '100%' }}>
           {record.schema_fields && record.schema_fields.length > 0 ? (
             <Space wrap size={[4, 4]}>
               {record.schema_fields.slice(0, 3).map((f, i) => (
@@ -391,13 +421,16 @@ export function ServiceDetailPage() {
   if (loading) {
     return (
       <div style={{ textAlign: 'center', padding: '80px 0' }}>
-        <Spin size="large" tip="正在从微服务实时加载工具清单..." />
+        <Space orientation="vertical" align="center" size={12}>
+          <Spin size="large" />
+          <Typography.Text type="secondary">正在从微服务实时加载工具清单...</Typography.Text>
+        </Space>
       </div>
     )
   }
 
   return (
-    <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+    <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
       {/* 1. Top MCP Service Isolation Switcher Bar */}
       <div
         style={{
@@ -475,7 +508,19 @@ export function ServiceDetailPage() {
               {service?.name || serviceId}
             </span>
             <Tag color="purple">{service?.protocol?.toUpperCase() || 'MCP'}</Tag>
-            {service?.live_state === 'ready' ? (
+            {service?.account_health === 'challenge_required' ? (
+              <Tag color="warning" icon={<WarningOutlined />}>
+                需验证 / 本地缓存降级
+              </Tag>
+            ) : service?.account_status === 'degraded' ||
+              (service?.live_state === 'ready' &&
+                service?.is_authenticated === false &&
+                service?.service_id !== 'xiecheng' &&
+                !service?.channels?.includes('ctrip')) ? (
+              <Tag color="warning" icon={<WarningOutlined />}>
+                {service?.status_text || '待扫码授权'}
+              </Tag>
+            ) : service?.live_state === 'ready' ? (
               <Tag color="success" icon={<CheckCircleOutlined />}>
                 运行就绪 (Ready)
               </Tag>
@@ -515,33 +560,58 @@ export function ServiceDetailPage() {
           </Space>
         }
       >
-        <Descriptions size="small" column={{ xxl: 4, xl: 4, lg: 2, md: 2, sm: 1, xs: 1 }}>
-          <Descriptions.Item label="服务唯一标识">
-            <Typography.Text code>{service?.service_id}</Typography.Text>
-          </Descriptions.Item>
-          <Descriptions.Item label="网络探测延迟">
-            <span style={{ fontWeight: 600, color: '#389e0d' }}>{service?.latency_ms || 0} ms</span>
-          </Descriptions.Item>
-          <Descriptions.Item label="工具放行配额">
-            <span style={{ fontWeight: 600 }}>
-              {allowedCount} 放行 / 共 {tools.length} 个
-            </span>
-          </Descriptions.Item>
-          <Descriptions.Item label="平台渠道">
-            <Space size={4}>
-              {(service?.channels || []).map((c) => (
-                <Tag key={c} color="purple">
-                  {c}
-                </Tag>
-              ))}
-            </Space>
-          </Descriptions.Item>
-          <Descriptions.Item label="服务端点地址" span={4}>
-            <Typography.Text code copyable>
-              {service?.mcp_url || service?.base_url || '未配置'}
-            </Typography.Text>
-          </Descriptions.Item>
-        </Descriptions>
+        <Descriptions
+          size="small"
+          column={{ xxl: 4, xl: 4, lg: 2, md: 2, sm: 1, xs: 1 }}
+          items={[
+            {
+              key: 'service_id',
+              label: '服务唯一标识',
+              children: <Typography.Text code>{service?.service_id}</Typography.Text>,
+            },
+            {
+              key: 'latency_ms',
+              label: '网络探测延迟',
+              children: (
+                <span style={{ fontWeight: 600, color: '#389e0d' }}>
+                  {service?.latency_ms || 0} ms
+                </span>
+              ),
+            },
+            {
+              key: 'quota',
+              label: '工具放行配额',
+              children: (
+                <span style={{ fontWeight: 600 }}>
+                  {allowedCount} 放行 / 共 {tools.length} 个
+                </span>
+              ),
+            },
+            {
+              key: 'channels',
+              label: '平台渠道',
+              children: (
+                <Space size={4}>
+                  {(service?.channels || []).map((c) => (
+                    <Tag key={c} color="purple">
+                      {c}
+                    </Tag>
+                  ))}
+                </Space>
+              ),
+            },
+            {
+              key: 'endpoint',
+              label: '服务端点地址',
+              span: 'filled',
+              children: (
+                <Typography.Text code copyable>
+                  {service?.mcp_url || service?.base_url || '未配置'}
+                </Typography.Text>
+              ),
+            },
+          ]}
+        />
       </Card>
 
       {/* 3. Dedicated Clean Tools Table */}
@@ -607,7 +677,7 @@ export function ServiceDetailPage() {
         ]}
         width={680}
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%' }}>
           <div>
             <Typography.Text strong>入参 Schema (Input Schema):</Typography.Text>
             <pre
@@ -682,11 +752,11 @@ export function ServiceDetailPage() {
           </Button>,
         ]}
       >
-        <Space direction="vertical" size="middle" style={{ width: '100%', marginTop: 8 }}>
+        <Space orientation="vertical" size="middle" style={{ width: '100%', marginTop: 8 }}>
           <Alert
             type="info"
             showIcon
-            message={testModalTool?.description || '外部 MCP 工具调用'}
+            title={testModalTool?.description || '外部 MCP 工具调用'}
             description={
               <div>
                 所属服务: <Tag color="purple">{service?.name || serviceId}</Tag> | 
