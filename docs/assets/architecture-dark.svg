@@ -1,0 +1,205 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1260 848" width="1260" height="848" fill="none">
+<style>.sans { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif; }.mono { font-family: 'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace; }</style>
+<rect x="2.0" y="2.0" width="1256.0" height="844.0" rx="18.0" fill="#171614" stroke="#2E2C28" stroke-width="1.5" />
+<rect x="28.0" y="18.0" width="26.0" height="26.0" rx="7.0" fill="#1F1E1B" stroke="#3B3832" stroke-width="1" />
+<path d="M41 22.5C41.3 24.6 42.2 25.5 44.3 25.8C42.2 26.1 41.3 27.0 41 29.1C40.7 27.0 39.8 26.1 37.7 25.8C39.8 25.5 40.7 24.6 41 22.5Z" fill="#F97316"/>
+<path d="M34 36.5C34 32.6 37.1 29.5 41 29.5C44.9 29.5 48 32.6 48 36.5H34Z" fill="#FAF9F5"/>
+<text x="64.0" y="29.4" class="sans" font-size="15" font-weight="600" fill="#F5F3EE" text-anchor="start">Food Agent · 系统分层架构与数据流</text>
+<text x="64.0" y="46.0" class="mono" font-size="11" font-weight="400" fill="#9E998E" text-anchor="start">Evidence-First Dining Research Platform  |  FastAPI · Temporal · pgvector · MCP</text>
+<circle cx="774" cy="33" r="4.5" fill="#60A5FA" />
+<text x="784.0" y="37.0" class="sans" font-size="11" font-weight="600" fill="#9E998E" text-anchor="start">HTTP / SSE 实时流</text>
+<circle cx="922" cy="33" r="4.5" fill="#FB923C" />
+<text x="932.0" y="37.0" class="sans" font-size="11" font-weight="600" fill="#9E998E" text-anchor="start">Temporal 可靠编排</text>
+<circle cx="1070" cy="33" r="4.5" fill="#34D399" />
+<text x="1080.0" y="37.0" class="sans" font-size="11" font-weight="600" fill="#9E998E" text-anchor="start">MCP 工具与控制面</text>
+<rect x="28.0" y="62.0" width="1176.0" height="118.0" rx="12.0" fill="#1F1E1B" stroke="#32302B" stroke-width="1.0" />
+<text x="43.0" y="85.0" class="sans" font-size="11" font-weight="600" fill="#A8A296" text-anchor="start">01  前端交互层  FRONTEND WORKBENCH &amp; OPS</text>
+<text x="1189.0" y="85.0" class="mono" font-size="11" font-weight="400" fill="#A8A296" text-anchor="end">frontend/ · React 19 + TypeScript · :5173</text>
+<rect x="44.0" y="94.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="44.0" y="92.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="59.0" y="118.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">对话探店工作台</text>
+<rect x="327.8" y="103.5" width="71.2" height="21.0" rx="5.0" fill="#33302B" />
+<text x="363.4" y="117.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">Web / H5</text>
+<text x="59.0" y="142.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">6 步实时工具卡片 · 流式结构化 Markdown 报告</text>
+<text x="59.0" y="160.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">双列核验商户卡片 · 横向对比表 · 门店实拍抽屉</text>
+<rect x="432.0" y="94.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="432.0" y="92.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="447.0" y="118.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">个人中心与偏好管理</text>
+<rect x="722.7" y="103.5" width="64.3" height="21.0" rx="5.0" fill="#33302B" />
+<text x="754.9" y="117.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">Profile</text>
+<text x="447.0" y="142.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">历史多轮会话秒级恢复 · 跨端 UUID 身份对齐</text>
+<text x="447.0" y="160.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">收藏餐厅管理（稳定 32 位哈希）· 常驻城市与忌口</text>
+<rect x="820.0" y="94.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="820.0" y="92.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="835.0" y="118.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">认证与运维管控中心</text>
+<rect x="1083.1" y="103.5" width="91.9" height="21.0" rx="5.0" fill="#33302B" />
+<text x="1129.0" y="117.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">/ops &amp; Auth</text>
+<text x="835.0" y="142.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">扫码授权轮询 · 浏览器辅助登录 · Cookie 导入恢复</text>
+<text x="835.0" y="160.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">MCP 服务目录探活 · Temporal 任务与证据链观测</text>
+<rect x="28.0" y="220.0" width="1176.0" height="118.0" rx="12.0" fill="#1F1E1B" stroke="#32302B" stroke-width="1.0" />
+<text x="43.0" y="243.0" class="sans" font-size="11" font-weight="600" fill="#A8A296" text-anchor="start">02  API 传输与控制网关  FASTAPI GATEWAY</text>
+<text x="1189.0" y="243.0" class="mono" font-size="11" font-weight="400" fill="#A8A296" text-anchor="end">src/api/ · REST + SSE · :8000</text>
+<rect x="44.0" y="252.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="44.0" y="250.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="59.0" y="276.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">Search &amp; SSE Stream</text>
+<rect x="314.0" y="261.5" width="85.0" height="21.0" rx="5.0" fill="#33302B" />
+<text x="356.5" y="275.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">/v1/search</text>
+<text x="59.0" y="300.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">统一会话检索入口 · Redis Streams 实时事件推送</text>
+<text x="59.0" y="318.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">支持 Last-Event-ID 断线重连与终态快照自愈</text>
+<rect x="432.0" y="252.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="432.0" y="250.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="447.0" y="276.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">User &amp; Favorites Service</text>
+<rect x="715.8" y="261.5" width="71.2" height="21.0" rx="5.0" fill="#33302B" />
+<text x="751.4" y="275.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">/v1/user</text>
+<text x="447.0" y="300.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">用户画像与偏好读写 · 历史检索记录分页与清理</text>
+<text x="447.0" y="318.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">商户档案持久化对齐 · 会话上下文快照恢复</text>
+<rect x="820.0" y="252.5" width="368.0" height="76.0" rx="9.0" fill="#12110F" />
+<rect x="820.0" y="250.0" width="368.0" height="76.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="835.0" y="276.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">Platform Connector Control</text>
+<rect x="1076.2" y="261.5" width="98.8" height="21.0" rx="5.0" fill="#33302B" />
+<text x="1125.6" y="275.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">/v1/platform</text>
+<text x="835.0" y="300.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">上游账号服务健康探针 · 登录状态机与过盾链接透传</text>
+<text x="835.0" y="318.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">敏感凭据零落盘代理 · 运行时模型治理与指标聚合</text>
+<path d="M 340.0 168.0 L 340.0 250.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="340.0,250.0 336.0,243.0 344.0,243.0" fill="#60A5FA" />
+<polygon points="340.0,168.0 344.0,175.0 336.0,175.0" fill="#60A5FA" />
+<rect x="294.0" y="190.0" width="92.0" height="20.0" rx="10.0" fill="#23211E" stroke="#60A5FA" stroke-width="1.1" />
+<text x="340.0" y="203.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">POST + SSE</text>
+<path d="M 616.0 168.0 L 616.0 250.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="616.0" cy="168.0" r="3" fill="#60A5FA" />
+<polygon points="616.0,250.0 612.0,243.0 620.0,243.0" fill="#60A5FA" />
+<rect x="572.0" y="190.0" width="88.0" height="20.0" rx="10.0" fill="#23211E" stroke="#60A5FA" stroke-width="1.1" />
+<text x="616.0" y="203.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">REST JSON</text>
+<path d="M 950.0 168.0 L 950.0 250.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="950.0" cy="168.0" r="3" fill="#60A5FA" />
+<polygon points="950.0,250.0 946.0,243.0 954.0,243.0" fill="#60A5FA" />
+<rect x="906.0" y="190.0" width="88.0" height="20.0" rx="10.0" fill="#23211E" stroke="#60A5FA" stroke-width="1.1" />
+<text x="950.0" y="203.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">REST JSON</text>
+<rect x="28.0" y="384.0" width="772.0" height="238.0" rx="12.0" fill="#231F1A" stroke="#9A4E1C" stroke-width="1.4" />
+<text x="43.0" y="407.0" class="sans" font-size="11" font-weight="600" fill="#FDBA74" text-anchor="start">03  可靠任务编排与自适应调研核心  DURABLE AGENT CORE</text>
+<text x="785.0" y="407.0" class="mono" font-size="11" font-weight="400" fill="#A8A296" text-anchor="end">orchestrator/ · research/</text>
+<rect x="44.0" y="418.5" width="352.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="44.0" y="416.0" width="352.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="59.0" y="442.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">ResearchCoordinator &amp; Worker</text>
+<rect x="311.8" y="427.5" width="71.2" height="21.0" rx="5.0" fill="#3B2416" />
+<text x="347.4" y="441.6" class="mono" font-size="10" font-weight="600" fill="#FDBA74" text-anchor="middle">Temporal</text>
+<text x="59.0" y="466.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">research 持久化任务队列 (:7233) · 超时重试</text>
+<text x="59.0" y="484.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">实时同步 reliable_tasks 与进度投影至数据库</text>
+<rect x="432.0" y="418.5" width="352.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="432.0" y="416.0" width="352.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="447.0" y="442.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">XHSFoodOrchestrator 主编排器</text>
+<rect x="706.7" y="427.5" width="64.3" height="21.0" rx="5.0" fill="#3B2416" />
+<text x="738.9" y="441.6" class="mono" font-size="10" font-weight="600" fill="#FDBA74" text-anchor="middle">core.py</text>
+<text x="447.0" y="466.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">闲聊/调研意图路由 · 6 步实时工具状态事件发射</text>
+<text x="447.0" y="484.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">流式结构化 Markdown 报告合成与流截断自愈兜底</text>
+<path d="M 396.0 457.0 L 432.0 457.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="396.0" cy="457.0" r="3" fill="#FB923C" />
+<polygon points="432.0,457.0 425.0,461.0 425.0,453.0" fill="#FB923C" />
+<rect x="44.0" y="524.5" width="228.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="44.0" y="522.0" width="228.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="59.0" y="548.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">原生语义与记忆融合</text>
+<rect x="187.8" y="533.5" width="71.2" height="21.0" rx="5.0" fill="#33302B" />
+<text x="223.4" y="547.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">Resolver</text>
+<text x="59.0" y="572.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">继承会话与长期城市/县区</text>
+<text x="59.0" y="590.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">注入预算、场景与忌口约束</text>
+<rect x="292.0" y="524.5" width="252.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="292.0" y="522.0" width="252.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="307.0" y="548.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">Adaptive 评论工作流</text>
+<rect x="439.1" y="533.5" width="91.9" height="21.0" rx="5.0" fill="#3B2416" />
+<text x="485.1" y="547.6" class="mono" font-size="10" font-weight="600" fill="#FDBA74" text-anchor="middle">Multi-Round</text>
+<text x="307.0" y="572.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">小红书评论筛店 · 软文水军过滤</text>
+<text x="307.0" y="590.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">大众点评权威对齐 · 口碑分歧归档</text>
+<rect x="564.0" y="524.5" width="220.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="564.0" y="522.0" width="220.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="579.0" y="548.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">SessionCorpus 语料库</text>
+<rect x="720.5" y="533.5" width="50.5" height="21.0" rx="5.0" fill="#33302B" />
+<text x="745.8" y="547.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">Reuse</text>
+<text x="579.0" y="572.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">多轮追问零爬虫二次精排</text>
+<text x="579.0" y="590.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">不足时自动触发次轮补采</text>
+<path d="M 560.0 498.0 L 560.0 504.0 Q 560.0 510.0 554.0 510.0 L 424.0 510.0 Q 418.0 510.0 418.0 516.0 L 418.0 522.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="560.0" cy="498.0" r="3" fill="#FB923C" />
+<polygon points="418.0,522.0 414.0,515.0 422.0,515.0" fill="#FB923C" />
+<path d="M 272.0 563.0 L 292.0 563.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="272.0" cy="563.0" r="3" fill="#FB923C" />
+<polygon points="292.0,563.0 285.0,567.0 285.0,559.0" fill="#FB923C" />
+<path d="M 544.0 563.0 L 564.0 563.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="564.0,563.0 557.0,567.0 557.0,559.0" fill="#FB923C" />
+<polygon points="544.0,563.0 551.0,559.0 551.0,567.0" fill="#FB923C" />
+<path d="M 220.0 326.0 L 220.0 348.0 Q 220.0 354.0 226.0 354.0 L 376.0 354.0 Q 382.0 354.0 382.0 360.0 L 382.0 416.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="220.0" cy="326.0" r="3" fill="#FB923C" />
+<polygon points="382.0,416.0 378.0,409.0 386.0,409.0" fill="#FB923C" />
+<rect x="239.0" y="344.0" width="106.0" height="20.0" rx="10.0" fill="#23211E" stroke="#FB923C" stroke-width="1.1" />
+<text x="292.0" y="357.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">Task Dispatch</text>
+<rect x="832.0" y="384.0" width="372.0" height="238.0" rx="12.0" fill="#1F1E1B" stroke="#32302B" stroke-width="1.0" />
+<text x="847.0" y="407.0" class="sans" font-size="11" font-weight="600" fill="#A8A296" text-anchor="start">04  状态与向量记忆底座  DATA &amp; MEMORY</text>
+<text x="1189.0" y="407.0" class="mono" font-size="11" font-weight="400" fill="#A8A296" text-anchor="end">services/</text>
+<rect x="848.0" y="418.5" width="340.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="848.0" y="416.0" width="340.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="863.0" y="442.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">Redis 热态与事件流总线</text>
+<rect x="1124.5" y="427.5" width="50.5" height="21.0" rx="5.0" fill="#33302B" />
+<text x="1149.8" y="441.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">:6379</text>
+<text x="863.0" y="466.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">L1 会话短期上下文滑动窗口缓存</text>
+<text x="863.0" y="484.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">Redis Streams 跨进程 SSE 实时广播通道</text>
+<rect x="848.0" y="524.5" width="340.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="848.0" y="522.0" width="340.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="863.0" y="548.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">PostgreSQL + pgvector</text>
+<rect x="1124.5" y="533.5" width="50.5" height="21.0" rx="5.0" fill="#33302B" />
+<text x="1149.8" y="547.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">:5432</text>
+<text x="863.0" y="572.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">核验商户主档案库 · 会话历史 · reliable_tasks</text>
+<text x="863.0" y="590.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">用户长期饮食偏好与常驻地向量语义检索</text>
+<path d="M 710.0 326.0 L 710.0 342.0 Q 710.0 348.0 716.0 348.0 L 1194.0 348.0 Q 1200.0 348.0 1200.0 354.0 L 1200.0 557.0 Q 1200.0 563.0 1194.0 563.0 L 1188.0 563.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="710.0" cy="326.0" r="3" fill="#60A5FA" />
+<polygon points="1188.0,563.0 1195.0,559.0 1195.0,567.0" fill="#60A5FA" />
+<path d="M 398.0 326.0 L 398.0 362.0 Q 398.0 368.0 404.0 368.0 L 1086.0 368.0 Q 1092.0 368.0 1092.0 374.0 L 1092.0 416.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="1092.0,416.0 1088.0,409.0 1096.0,409.0" fill="#60A5FA" />
+<polygon points="398.0,326.0 402.0,333.0 394.0,333.0" fill="#60A5FA" />
+<rect x="476.0" y="358.0" width="124.0" height="20.0" rx="10.0" fill="#23211E" stroke="#60A5FA" stroke-width="1.1" />
+<text x="538.0" y="371.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">SSE Event Stream</text>
+<path d="M 784.0 457.0 L 848.0 457.0" stroke="#60A5FA" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="784.0" cy="457.0" r="3" fill="#60A5FA" />
+<polygon points="848.0,457.0 841.0,461.0 841.0,453.0" fill="#60A5FA" />
+<path d="M 784.0 574.0 L 848.0 574.0" stroke="#FB923C" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="848.0,574.0 841.0,578.0 841.0,570.0" fill="#FB923C" />
+<polygon points="784.0,574.0 791.0,570.0 791.0,578.0" fill="#FB923C" />
+<line x1="28" y1="648" x2="1204" y2="648" stroke="#46423B" stroke-width="1.3" stroke-dasharray="6 5" />
+<rect x="421.0" y="637.0" width="358.0" height="22.0" rx="11.0" fill="#171614" stroke="#46423B" stroke-width="1.0" />
+<text x="600.0" y="651.6" class="sans" font-size="10" font-weight="600" fill="#A6A196" text-anchor="middle">MCP 协议与凭据安全隔离边界  ·  主仓库零平台 Cookie 与零签名器</text>
+<rect x="28.0" y="696.0" width="1176.0" height="130.0" rx="12.0" fill="#1D1C19" stroke="#322F2A" stroke-width="1.0" />
+<text x="43.0" y="719.0" class="sans" font-size="11" font-weight="600" fill="#A8A296" text-anchor="start">05  独立托管账号与 MCP 服务群</text>
+<text x="1189.0" y="719.0" class="mono" font-size="11" font-weight="400" fill="#A8A296" text-anchor="end">HTTP Control + JSON-RPC 2.0 (/mcp)</text>
+<rect x="44.0" y="730.5" width="368.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="44.0" y="728.0" width="368.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="59.0" y="754.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">小红书 MCP 服务 (xhs-mcp-service)</text>
+<rect x="286.4" y="739.5" width="112.6" height="21.0" rx="5.0" fill="#33302B" />
+<text x="342.7" y="753.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">:8101 · xhs_pc</text>
+<text x="59.0" y="778.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">只读工具：notes.search / detail / comments.search</text>
+<text x="59.0" y="796.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">SQLite 加密会话 · 461/471 风控识别 · Cookie 导入</text>
+<rect x="432.0" y="730.5" width="368.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="432.0" y="728.0" width="368.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="447.0" y="754.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">大众点评 MCP 服务 (dz-engine)</text>
+<rect x="660.6" y="739.5" width="126.4" height="21.0" rx="5.0" fill="#33302B" />
+<text x="723.8" y="753.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">:8102 · dianping</text>
+<text x="447.0" y="778.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">只读工具：dianping.search / detail / reviews / filters</text>
+<text x="447.0" y="796.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">SSR 内嵌缓存解析 · 全国市县 ID · challenge_url 透传</text>
+<rect x="820.0" y="730.5" width="368.0" height="82.0" rx="9.0" fill="#12110F" />
+<rect x="820.0" y="728.0" width="368.0" height="82.0" rx="9.0" fill="#272521" stroke="#3B3832" stroke-width="1.1" />
+<text x="835.0" y="754.7" class="sans" font-size="13" font-weight="600" fill="#F5F3EE" text-anchor="start">携程旅行 MCP 服务 (ctrip-protocol)</text>
+<rect x="1069.3" y="739.5" width="105.7" height="21.0" rx="5.0" fill="#33302B" />
+<text x="1122.1" y="753.6" class="mono" font-size="10" font-weight="600" fill="#C8C3B8" text-anchor="middle">:8100 · ctrip</text>
+<text x="835.0" y="778.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">只读工具：机票批次检索 · 高铁车次 · 酒店城市与接驳</text>
+<text x="835.0" y="796.0" class="sans" font-size="11" font-weight="400" fill="#A6A196" text-anchor="start">Streamable HTTP 协议 · 免登录公开只读查询能力</text>
+<path d="M 418.0 604.0 L 418.0 668.0 Q 418.0 674.0 412.0 674.0 L 366.0 674.0 Q 360.0 674.0 360.0 680.0 L 360.0 728.0" stroke="#34D399" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="418.0" cy="604.0" r="3" fill="#34D399" />
+<polygon points="360.0,728.0 356.0,721.0 364.0,721.0" fill="#34D399" />
+<path d="M 418.0 604.0 L 418.0 668.0 Q 418.0 674.0 424.0 674.0 L 610.0 674.0 Q 616.0 674.0 616.0 680.0 L 616.0 728.0" stroke="#34D399" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="616.0,728.0 612.0,721.0 620.0,721.0" fill="#34D399" />
+<path d="M 418.0 604.0 L 418.0 668.0 Q 418.0 674.0 424.0 674.0 L 910.0 674.0 Q 916.0 674.0 916.0 680.0 L 916.0 728.0" stroke="#34D399" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<polygon points="916.0,728.0 912.0,721.0 920.0,721.0" fill="#34D399" />
+<rect x="427.0" y="664.0" width="178.0" height="20.0" rx="10.0" fill="#23211E" stroke="#34D399" stroke-width="1.1" />
+<text x="516.0" y="677.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">JSON-RPC /mcp (Read-Only)</text>
+<path d="M 1188.0 288.0 L 1224.0 288.0 Q 1230.0 288.0 1230.0 294.0 L 1230.0 763.0 Q 1230.0 769.0 1224.0 769.0 L 1188.0 769.0" stroke="#34D399" stroke-width="1.75" stroke-linecap="round" fill="none" />
+<circle cx="1188.0" cy="288.0" r="3" fill="#34D399" />
+<polygon points="1188.0,769.0 1195.0,765.0 1195.0,773.0" fill="#34D399" />
+<rect x="1135.0" y="664.0" width="98.0" height="20.0" rx="10.0" fill="#23211E" stroke="#34D399" stroke-width="1.1" />
+<text x="1184.0" y="677.6" class="mono" font-size="10" font-weight="600" fill="#DAD6CC" text-anchor="middle">HTTP Control</text>
+</svg>

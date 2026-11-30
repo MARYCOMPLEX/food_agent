@@ -75,51 +75,13 @@
 
 ## 系统架构
 
-```mermaid
-flowchart TB
-    subgraph L1["Frontend (React 19 + TypeScript · :5173)"]
-        UI_Chat["对话工作台 (Conversation / useChat)"]
-        UI_Auth["认证与验证组件 (QrLoginModal)"]
-        UI_Ops["运维控制台 (/ops)"]
-    end
-
-    subgraph L2["API Gateway (FastAPI · :8000)"]
-        API_Search["/v1/search & SSE Stream"]
-        API_Plat["/v1/platform 连接器与会话控制"]
-        API_User["/v1/user & /v1/favorites"]
-    end
-
-    subgraph L3["Orchestration & Durable Worker"]
-        Temporal["ResearchCoordinator + Temporal Worker (:7233)"]
-        Orch["XHSFoodOrchestrator (意图分流 / 进度投影 / Markdown 合成)"]
-    end
-
-    subgraph L4["Research & Memory Core"]
-        Sem["语义与记忆解析 (semantic_resolver)"]
-        WF["AdaptiveFoodResearchWorkflow (Planner ⇄ MCP ⇄ Critic)"]
-        Corpus["SessionCorpus (会话语料精排复用)"]
-    end
-
-    subgraph L5["Storage & External MCP Services"]
-        Redis[("Redis :6379<br/>热缓存 + SSE Streams")]
-        PG[("PostgreSQL + pgvector :5432<br/>商户库 / 任务投影 / 向量记忆")]
-        XHS["小红书 MCP (:8101)"]
-        DP["大众点评 MCP (:8102)"]
-    end
-
-    UI_Chat -->|REST + SSE| API_Search
-    UI_Chat --> API_User
-    UI_Auth & UI_Ops --> API_Plat
-    API_Search --> Temporal --> Orch
-    API_Search <--> Redis
-    Orch --> Redis & Sem & WF
-    Sem <--> PG
-    WF <--> Corpus
-    Corpus <--> Redis & PG
-    WF -->|JSON-RPC /mcp| XHS & DP
-    API_Plat -->|HTTP Control| XHS & DP
-    API_User & Temporal --> PG
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img src="docs/assets/architecture-light.svg" width="100%" alt="Food Agent 系统分层架构与数据流" />
+  </picture>
+</p>
 
 ### 服务与默认端口
 
