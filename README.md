@@ -11,6 +11,7 @@
     <img src="https://img.shields.io/badge/protocol-MCP-ea580c?style=flat-square" alt="MCP" />
   </p>
   <p>
+    <a href="#实测界面预览">界面预览</a> ·
     <a href="#系统架构">系统架构</a> ·
     <a href="#快速启动">快速启动</a> ·
     <a href="#平台连接与验证">平台连接与验证</a> ·
@@ -19,6 +20,10 @@
     <a href="CHANGELOG.md">更新日志</a>
   </p>
 </div>
+
+<p align="center">
+  <img src="docs/assets/showcase.gif" width="100%" alt="Food Agent 全流程实测演示动图" />
+</p>
 
 ---
 
@@ -30,6 +35,41 @@
 - **权威商户对齐**：按目标城市与下辖区县自动匹配大众点评门店评分、人均消费、详细地址、招牌菜与实拍图集。
 - **原生会话与长期记忆**：结合 PostgreSQL (`pgvector`) 与 Redis 维护用户常驻城市、口味偏好及忌口；追问筛选优先在当前会话评论语料库内二次精排，证据不足时自动增量补采。
 - **全栈可观测工作台**：提供桌面/移动端自适应对话界面（6 步实时工具流、结构化 Markdown 报告、门店抽屉与多店对比表）以及 `/ops` 运维监控后台。
+
+---
+
+## 实测界面预览
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/assets/01-workbench-markdown-results.png">
+        <img src="docs/assets/01-workbench-markdown-results.png" width="100%" alt="结构化 Markdown 报告与核验卡片" />
+      </a>
+      <p align="center"><sub><strong>多轮追问与结构化报告</strong>：流式 Markdown 总结、分歧提示与双列核验商户卡片</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/assets/02-dianping-shop-drawer.png">
+        <img src="docs/assets/02-dianping-shop-drawer.png" width="100%" alt="大众点评实拍图集与菜品原声抽屉" />
+      </a>
+      <p align="center"><sub><strong>权威门店档案抽屉</strong>：评分分项、实拍图集与招牌菜食客原声评价对位</sub></p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/assets/03-merchant-comparison-table.png">
+        <img src="docs/assets/03-merchant-comparison-table.png" width="100%" alt="多商户横向指标对比视图" />
+      </a>
+      <p align="center"><sub><strong>横向对比表格视图</strong>：一键切换紧凑表格，集中比对招牌菜、评分与人均消费</sub></p>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/assets/04-ops-control-console.png">
+        <img src="docs/assets/04-ops-control-console.png" width="100%" alt="Ops 运维总览与 MCP 通道监控" />
+      </a>
+      <p align="center"><sub><strong>Ops 运维管控中心</strong>：实时监控 MCP 连接健康度、工具注册量、任务吞吐与脱敏审计</sub></p>
+    </td>
+  </tr>
+</table>
 
 ---
 

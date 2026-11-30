@@ -163,6 +163,8 @@ bug-records/
 !src/**/README.md
 !docs/
 docs/*
+!docs/assets/
+!docs/assets/*
 !docs/backend-api.md
 !docs/frontend-ui-requirements.md
 !docs/account-services.md
