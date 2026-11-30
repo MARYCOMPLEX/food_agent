@@ -1,7 +1,9 @@
 {
   "name": "food-agent-web",
+  "description": "Conversational dining research workbench and operations console for Food Agent",
   "type": "module",
   "version": "1.0.0",
+  "license": "MIT",
   "private": true,
   "scripts": {
     "dev": "vite",

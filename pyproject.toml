@@ -1,9 +1,20 @@
 [project]
 name = "food-agent"
 version = "1.0.0"
-description = "Food Agent 美食智能推荐与调研平台 - 独立微服务版"
+description = "基于多源评论取证与 MCP 协议的餐饮探店调研 Agent 平台"
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12,<3.13"
+authors = [{ name = "MARYCOMPLEX" }]
+keywords = [
+    "ai-agent",
+    "mcp",
+    "model-context-protocol",
+    "fastapi",
+    "temporal",
+    "pgvector",
+    "food-discovery",
+]
 dependencies = [
     # FastAPI and server
     "fastapi>=0.104.0",
@@ -69,6 +80,12 @@ dev = [
     # Frontend release qualification only; never installed in runtime images.
     "playwright>=1.40.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/MARYCOMPLEX/food_agent"
+Repository = "https://github.com/MARYCOMPLEX/food_agent.git"
+Changelog = "https://github.com/MARYCOMPLEX/food_agent/blob/master/CHANGELOG.md"
+Issues = "https://github.com/MARYCOMPLEX/food_agent/issues"
 
 [project.entry-points."food_agent.domain_packs"]
 food = "food_agent.domain_packs.food:create_food_pack"
