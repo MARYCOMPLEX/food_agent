@@ -24,6 +24,7 @@ export interface ChatMessage {
   profiles?: any[]
   evidence?: any[]
   controversies?: any[]
+  spatialPlan?: any
   attachedContext?: { type: 'shop' | 'controversy'; title: string } | null
   isStreaming?: boolean
   error?: string
@@ -31,12 +32,19 @@ export interface ChatMessage {
 }
 
 const STEP_META: Record<string, { name: string; kind: string; defaultLabel: string }> = {
-  step1: { name: 'intent_parser', kind: 'think', defaultLabel: '解析就餐意图与地域约束' },
+  step1: { name: 'intent_parser', kind: 'think', defaultLabel: '理解诉求并自主规划工具路径' },
+  step_corpus: { name: 'session_corpus_search', kind: 'read', defaultLabel: '检索会话记忆筛选餐饮候选与聚集街区' },
+  step_ctrip: { name: 'ctrip_hotel_mcp', kind: 'ctrip', defaultLabel: '检索携程区域酒店价格、年份与住客评价' },
+  step_geo: { name: 'amap_geo_mcp', kind: 'web', defaultLabel: '调用高德路网测算距离与通勤耗时' },
   step2: { name: 'xhs_mcp_search', kind: 'xhs', defaultLabel: '采集小红书真实笔记与食客评论' },
   step3: { name: 'candidate_extractor', kind: 'candidates', defaultLabel: '抽取并归一化候选门店实体' },
   step4: { name: 'evidence_verifier', kind: 'evidence', defaultLabel: '交叉比对评论证据链与争议焦点' },
   step5: { name: 'dianping_mcp_profile', kind: 'dianping', defaultLabel: '核验大众点评门店事实与人均档案' },
-  step6: { name: 'report_synthesizer', kind: 'write', defaultLabel: '综合生成餐饮推荐与避坑报告' },
+  step6: { name: 'report_synthesizer', kind: 'write', defaultLabel: '综合生成推荐与决策报告' },
+}
+
+function cleanStepLabelText(raw?: string): string {
+  return String(raw || '').replace(/\.{2,}$/, '').replace(/…+$/, '').trim()
 }
 
 export function buildRecoveredResearchTools(
@@ -905,6 +913,7 @@ export function isDraftSessionId(id?: string | null): boolean {
 export interface UseChatOptions {
   threadId: string
   selectedModel?: string
+  pinnedShops?: any[]
   onSessionResolved?: (
     newSessionId: string,
     firstUserQuery: string,
@@ -923,6 +932,7 @@ export interface UseChatOptions {
 export function useChat({
   threadId,
   selectedModel,
+  pinnedShops,
   onSessionResolved,
   onRunStarted,
 }: UseChatOptions) {
@@ -1368,6 +1378,7 @@ export function useChat({
           backendSessionId,
           selectedModel || undefined,
           historyPayload.length > 0 ? historyPayload : undefined,
+          pinnedShops,
         )
         if (controller.signal.aborted || runEpochRef.current !== myEpoch) {
           return
@@ -1415,7 +1426,8 @@ export function useChat({
           if (event === 'step_start' || event === 'tool_start' || event === 'tool_call_start') {
             const stepId: string = data?.step || data?.id || `tool_${Date.now()}`
             const meta = STEP_META[stepId]
-            const label: string = meta?.defaultLabel || data?.label || data?.message || '执行调研工具'
+            const dynamicLabel = cleanStepLabelText(data?.label || data?.message)
+            const label: string = dynamicLabel || meta?.defaultLabel || '执行调研工具'
             const name: string = data?.name || meta?.name || stepId
             const kind: string = data?.kind || meta?.kind || inferToolKind(stepId, label)
             const hue: string = data?.hue || resolveHue(kind)
@@ -1431,53 +1443,11 @@ export function useChat({
             mutateLastAssistant(targetKey, assistantId, (last) => {
               const tools = (last.tools ?? []).slice()
 
-              // 若后端携带了完整 6 步规划清单 (`data.steps`)，预挂载全部待执行子任务为 spawning 状态
-              if (Array.isArray(data?.steps) && data.steps.length > 0) {
-                for (const rawStep of data.steps) {
-                  const sid = String(rawStep?.id || '')
-                  if (!sid) continue
-                  const smeta = STEP_META[sid]
-                  const existing = tools.find((t) => t.id === sid)
-                  if (!existing) {
-                    const skind = smeta?.kind || inferToolKind(sid, rawStep.label || '')
-                    const st: ToolStatus =
-                      rawStep.status === 'done'
-                        ? 'completed'
-                        : rawStep.status === 'error'
-                          ? 'failed'
-                          : rawStep.status === 'loading' || sid === stepId
-                            ? 'running'
-                            : 'spawning'
-                    tools.push({
-                      id: sid,
-                      name: smeta?.name || sid,
-                      kind: skind,
-                      hue: resolveHue(skind),
-                      label: smeta?.defaultLabel || rawStep.label || sid,
-                      target,
-                      status: st,
-                      resultStatus:
-                        st === 'completed'
-                          ? 'succeeded'
-                          : st === 'failed'
-                            ? 'failed'
-                            : st === 'running'
-                              ? 'responding'
-                              : undefined,
-                      startedAt: st === 'running' ? Date.now() : undefined,
-                      completedAt: st === 'completed' ? Date.now() : undefined,
-                      runId: resolvedRunId,
-                      run_id: resolvedRunId,
-                    })
-                  }
-                }
-              }
-
               const existingIdx = tools.findIndex((t) => t.id === stepId)
               if (existingIdx >= 0 && tools[existingIdx]) {
                 tools[existingIdx] = {
                   ...tools[existingIdx]!,
-                  label: tools[existingIdx]!.label || label,
+                  label: dynamicLabel || tools[existingIdx]!.label || label,
                   hue: tools[existingIdx]!.hue || hue,
                   status: frameStatus,
                   resultStatus: frameStatus === 'running' ? 'responding' : tools[existingIdx]!.resultStatus,
@@ -1514,11 +1484,31 @@ export function useChat({
             const targetStep = data?.step || data?.stepId || data?.id
             const isToolItem = data?.kind === 'tool_item' || Boolean(data?.item_id)
             mutateLastAssistant(targetKey, assistantId, (last) => {
-              if (!last.tools || last.tools.length === 0) return
-              const hasOtherRunning = last.tools.some(
+              const currentTools = (last.tools ?? []).slice()
+              if (targetStep && isToolItem && !currentTools.some((t) => t.id === targetStep)) {
+                const tMeta = STEP_META[targetStep]
+                const tKind = tMeta?.kind || inferToolKind(targetStep, msg || data?.title || '')
+                const hasRunning = currentTools.some((t) => t.status === 'running')
+                const initStatus: ToolStatus = targetStep === 'step3' && hasRunning ? 'spawning' : 'running'
+                currentTools.push({
+                  id: targetStep,
+                  name: tMeta?.name || targetStep,
+                  kind: tKind,
+                  hue: resolveHue(tKind),
+                  label: tMeta?.defaultLabel || cleanStepLabelText(msg) || targetStep,
+                  target: trimmed.slice(0, 28),
+                  status: initStatus,
+                  resultStatus: initStatus === 'running' ? 'responding' : undefined,
+                  startedAt: Date.now(),
+                  runId: resolvedRunId,
+                  run_id: resolvedRunId,
+                })
+              }
+              if (currentTools.length === 0) return
+              const hasOtherRunning = currentTools.some(
                 (x) => x.status === 'running' && x.id !== targetStep,
               )
-              last.tools = last.tools.map((t) => {
+              last.tools = currentTools.map((t) => {
                 const isMatch = targetStep
                   ? t.id === targetStep
                   : t.status === 'running'
@@ -1763,6 +1753,9 @@ export function useChat({
                   last.recommendations = mapped.recommendations
                   last.profiles = mapped.profiles
                 }
+                if (data?.spatialPlan && typeof data.spatialPlan === 'object') {
+                  last.spatialPlan = data.spatialPlan
+                }
                 const derived = buildStructuredEvidenceAndControversies({
                   rawRestaurants: recList,
                   recommendations: last.recommendations,
@@ -1868,6 +1861,7 @@ export function useChat({
       isStreaming,
       qc,
       selectedModel,
+      pinnedShops,
       updateMessages,
       mutateLastAssistant,
       onSessionResolved,

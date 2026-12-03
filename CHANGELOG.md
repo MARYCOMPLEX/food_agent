@@ -2,6 +2,24 @@
 
 All notable changes to **Food Agent** are documented in this file.
 
+## [1.2.0] - 2026-12-03
+
+> **架构演进说明**：本全栈服务端仓库现已完成阶段性里程碑并归档维护。项目主力开发已全面转向**纯移动端零部署新仓库 [MARYCOMPLEX/where-in](https://github.com/MARYCOMPLEX/where-in)**——将 Agent 大脑编排以及小红书、大众点评、携程、高德全部 MCP 工具链直接内置到 Android 手机端运行，无需部署任何云端服务器，填入 API Key 即可开箱使用。
+
+### 新增与重大改进
+
+- **跨领域「吃·住·行」空间协同与时间校验**
+  - 集成携程酒店检索与点评核验、高德地理编码/周边/多模态路线/距离矩阵/天气/确定性时间引擎。
+  - 新增空间行程投影（`spatial_projection`）及 Web / Android 空间行程面板，支持酒店候选、路径换乘、营业时间冲突预警与外部地图一键拉起。
+- **共享知识与地理缓存（Alembic `0014`）**
+  - 新增 `shared_knowledge_store`，支持跨会话复用地理编码、路线矩阵与经过滤的小红书/点评证据缓存。
+- **端云协同 Edge-Cloud MCP 协议与 M1/M2 全链路落地（Alembic `0015` / `0016`）**
+  - 服务端五表持久化状态机、独立 `client_tool_outbox` 二阶段中继、持锁 `clock_timestamp()` 严格超时裁决、单次云端兜底与 `sseVersion=v1` 事件契约。
+  - 强化安全与隐私防线：EC P-256 设备注册与挑战-响应恢复、Fail-Closed 鉴权、GPS `$ephemeral` 零落盘与日志脱敏（`diagnose=False`）、Gate B 共享缓存按条目白名单隔离。
+- **Android 原生客户端基线（`android-app/`）**
+  - 基于 Jetpack Compose（Material 3）完成对话工作台、实时工具步骤流、红黑榜卡片、详情抽屉、预选车与空间行程面板。
+  - 实现隔离 WebView 采集引擎（`IsolatedWebViewEngine`）、小红书/大众点评/携程端侧执行器、人工安全验证抽屉与请求级实时 GPS 权限/新鲜度控制。
+
 ## [1.0.0] - 2026-12-01
 
 ### 核心能力（1.0 正式版里程碑）

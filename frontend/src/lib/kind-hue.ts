@@ -26,7 +26,8 @@ export const KIND_HUE = {
   candidates: '#6366F1',  // Step 3: 候选商户识别
   evidence: '#10B981',    // Step 4: 评论证据链交叉核验
   dianping: '#F59E0B',    // Step 5: 大众点评 MCP 门店事实档案
-  ctrip: '#0EA5E9',       // 携程旅行 MCP 口碑补充
+  ctrip: '#0EA5E9',       // 携程旅行 MCP 酒店与出行核验
+  geo: '#0D9488',         // 高德路网与空间通勤测算
   profile: '#4B73FF',     // 商户画像构建
   synthesize: '#8B5CF6',  // Step 6: 综合评估与排序推荐
   approval: '#D97706',    // 高风险操作审批
@@ -43,9 +44,11 @@ export const resolveHue = (kind: string): string =>
 export function inferToolKind(nameOrStep?: string, label?: string): string {
   const raw = `${nameOrStep ?? ''} ${label ?? ''}`.toLowerCase()
   if (raw.includes('background task') || raw.includes('background')) return 'bash'
+  if (raw.includes('step_corpus') || raw.includes('会话记忆') || raw.includes('历史语料')) return 'read'
+  if (raw.includes('step_ctrip') || raw.includes('ctrip') || raw.includes('携程') || raw.includes('酒店')) return 'ctrip'
+  if (raw.includes('step_geo') || raw.includes('geo') || raw.includes('高德') || raw.includes('路网') || raw.includes('通勤')) return 'web'
   if (raw.includes('xhs') || raw.includes('小红书') || raw.includes('step2')) return 'xhs'
   if (raw.includes('dianping') || raw.includes('大众点评') || raw.includes('点评') || raw.includes('step5')) return 'dianping'
-  if (raw.includes('ctrip') || raw.includes('携程')) return 'ctrip'
   if (raw.includes('step1') || raw.includes('意图') || raw.includes('intent') || raw.includes('think')) return 'think'
   if (raw.includes('step3') || raw.includes('候选') || raw.includes('candidate') || raw.includes('门店')) return 'candidates'
   if (raw.includes('todo') || raw.includes('清单')) return 'todo'

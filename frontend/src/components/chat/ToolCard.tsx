@@ -167,6 +167,21 @@ export function ActionCard({
           : ''
       return liveNote ? `${baseTitle} · ${liveNote}` : `${baseTitle}…`
     }
+    const hasCtripStep = tools.some((t) => t.id === 'step_ctrip' || t.kind === 'ctrip')
+    const hasGeoStep = tools.some((t) => t.id === 'step_geo')
+    const hasCorpusStep = tools.some((t) => t.id === 'step_corpus')
+    if (hasCtripStep && hasGeoStep) {
+      return '已完成餐饮选址、携程酒店口碑与高德通勤测算'
+    }
+    if (hasCtripStep) {
+      return '已完成携程酒店价格年份与真实评价核验'
+    }
+    if (hasGeoStep) {
+      return '已完成高德实时路网与行程时间窗推演'
+    }
+    if (hasCorpusStep && !tools.some((t) => t.id === 'step2')) {
+      return '已基于会话记忆完成候选筛选与分析'
+    }
     const isResearchSteps = tools.some((t) => /^step\d+$/.test(t.id))
     if (isResearchSteps) {
       const s2 = typeof tools.find((t) => t.id === 'step2')?.result === 'string'

@@ -7,6 +7,7 @@ import base64
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 import json
+import subprocess
 import sys
 import time
 from typing import Any
@@ -48,6 +49,9 @@ _KNOWN_BUILTIN_CHANNELS = frozenset(
         "xiecheng",
         "ctrip_flight",
         "ctrip_hotel",
+        "geo",
+        "amap",
+        "gd_mcp",
     }
 )
 
@@ -739,8 +743,15 @@ _LOCAL_BROWSER_FLOWS: dict[str, dict[str, Any]] = {}
 
 _XHS_VISIBLE_BROWSER_SCRIPT = r"""
 import base64
+import ctypes
+from ctypes import wintypes
 import json
+import os
+import shutil
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -749,6 +760,89 @@ from playwright.sync_api import sync_playwright
 import_url = sys.argv[1]
 tenant_ref = sys.argv[2]
 timeout_sec = float(sys.argv[3])
+
+
+def find_local_browser_exe():
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        prog = os.environ.get("PROGRAMFILES", r"C:\Program Files")
+        prog_x86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
+        candidates = [
+            os.path.join(prog, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(prog_x86, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(local_app, "Google", "Chrome", "Application", "chrome.exe"),
+            os.path.join(prog_x86, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(prog, "Microsoft", "Edge", "Application", "msedge.exe"),
+            os.path.join(local_app, "Microsoft", "Edge", "Application", "msedge.exe"),
+        ]
+        for path in candidates:
+            if path and os.path.isfile(path):
+                return path
+    for cmd in ("google-chrome", "chromium", "msedge"):
+        found = shutil.which(cmd)
+        if found:
+            return found
+    return None
+
+
+def pick_free_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def bring_pid_window_to_front(root_pid):
+    if sys.platform != "win32" or not root_pid:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        matched_hwnds = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _enum_cb(hwnd, _lparam):
+            pid_val = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            if pid_val.value == root_pid:
+                cls_buf = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, cls_buf, 128)
+                title_len = user32.GetWindowTextLengthW(hwnd)
+                if "Chrome_WidgetWin" in cls_buf.value and title_len > 0:
+                    matched_hwnds.append(hwnd)
+            return True
+
+        cb = WNDENUMPROC(_enum_cb)
+        for _ in range(18):
+            matched_hwnds.clear()
+            user32.EnumWindows(cb, 0)
+            if matched_hwnds:
+                for hwnd in matched_hwnds:
+                    # Override inherited SW_HIDE (0) from background daemon parent:
+                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                    user32.ShowWindow(hwnd, 5)  # SW_SHOW
+                    # Toggle TOPMOST -> NOTOPMOST to reliably surface window above background lock:
+                    user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                    user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)
+                    user32.SetForegroundWindow(hwnd)
+                return True
+            time.sleep(0.25)
+    except Exception:
+        pass
+    return False
+
+
+def wait_cdp_ready(port, wait_sec=12.0):
+    end = time.monotonic() + wait_sec
+    url = f"http://127.0.0.1:{port}/json/version"
+    while time.monotonic() < end:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            time.sleep(0.25)
+    return False
+
 
 def try_import(cookies, storage_map):
     cookie_str = "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name") and c.get("value"))
@@ -767,101 +861,149 @@ def try_import(cookies, storage_map):
     with urllib.request.urlopen(req, timeout=15) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
+
+def cleanup_proc_and_dir(browser_proc, profile_dir):
+    if browser_proc is not None and browser_proc.poll() is None:
+        try:
+            if sys.platform == "win32":
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(browser_proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            else:
+                browser_proc.terminate()
+        except Exception:
+            pass
+    if profile_dir and os.path.isdir(profile_dir):
+        shutil.rmtree(profile_dir, ignore_errors=True)
+
+
 def main():
     checked_sessions = set()
     initial_settled = False
-    with sync_playwright() as pw:
-        browser = None
-        for channel in ("chrome", "msedge", None):
-            try:
-                kwargs = {"headless": False, "args": ["--disable-blink-features=AutomationControlled"]}
-                if channel:
-                    kwargs["channel"] = channel
-                browser = pw.chromium.launch(**kwargs)
-                break
-            except Exception:
-                continue
-        if browser is None:
-            print(json.dumps({"ok": False, "error": "本机未找到可用 Chrome / Edge 浏览器，请改用手动导入 Cookie"}), flush=True)
+    browser_exe = find_local_browser_exe()
+    if not browser_exe:
+        print(json.dumps({"ok": False, "error": "本机未找到可用 Chrome / Edge 浏览器，请改用手动导入 Cookie"}), flush=True)
+        return
+
+    cdp_port = pick_free_port()
+    profile_dir = tempfile.mkdtemp(prefix="xhs_login_gui_")
+    browser_proc = None
+
+    try:
+        popen_kwargs = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            si = subprocess.STARTUPINFO()
+            si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+            si.wShowWindow = 1  # SW_SHOWNORMAL (critical when parent daemon ran with SW_HIDE!)
+            popen_kwargs["startupinfo"] = si
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+        browser_proc = subprocess.Popen(
+            [
+                browser_exe,
+                f"--user-data-dir={profile_dir}",
+                f"--remote-debugging-port={cdp_port}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-blink-features=AutomationControlled",
+                "--new-window",
+                "--window-size=1280,860",
+                "--window-position=120,80",
+                "https://www.xiaohongshu.com/explore",
+            ],
+            **popen_kwargs,
+        )
+
+        bring_pid_window_to_front(browser_proc.pid)
+        if not wait_cdp_ready(cdp_port, wait_sec=15.0):
+            print(json.dumps({"ok": False, "error": "本机浏览器调试端口启动超时，请重试"}), flush=True)
             return
 
-        context = browser.new_context(viewport={"width": 1280, "height": 840})
-        page = context.new_page()
-        auth_hint = {"confirmed": False}
-
-        def on_response(resp):
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{cdp_port}")
+            context = browser.contexts[0] if browser.contexts else browser.new_context()
+            page = context.pages[0] if context.pages else context.new_page()
             try:
-                u = resp.url
-                if "/api/sns/web/v2/user/me" in u and resp.status == 200:
-                    body = resp.json()
-                    data = (body or {}).get("data") or {}
-                    if isinstance(data, dict) and data.get("guest") is False:
+                page.bring_to_front()
+            except Exception:
+                pass
+            bring_pid_window_to_front(browser_proc.pid)
+
+            auth_hint = {"confirmed": False}
+
+            def on_response(resp):
+                try:
+                    u = resp.url
+                    if "/api/sns/web/v2/user/me" in u and resp.status == 200:
+                        body = resp.json()
+                        data = (body or {}).get("data") or {}
+                        if isinstance(data, dict) and data.get("guest") is False:
+                            auth_hint["confirmed"] = True
+                    elif ("/api/sns/web/v1/login/qrcode/status" in u or "/api/sns/web/v2/login/code" in u) and resp.status == 200:
                         auth_hint["confirmed"] = True
-                elif ("/api/sns/web/v1/login/qrcode/status" in u or "/api/sns/web/v2/login/code" in u) and resp.status == 200:
-                    auth_hint["confirmed"] = True
+                except Exception:
+                    pass
+
+            for p in context.pages:
+                p.on("response", on_response)
+            context.on("page", lambda new_p: new_p.on("response", on_response))
+
+            time.sleep(2.0)
+            try:
+                init_cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+                for c in init_cookies:
+                    if c.get("name") == "web_session" and c.get("value") and not auth_hint["confirmed"]:
+                        checked_sessions.add(c["value"])
+                initial_settled = True
             except Exception:
                 pass
 
-        page.on("response", on_response)
-        try:
-            page.goto("https://www.xiaohongshu.com/explore", wait_until="domcontentloaded", timeout=35000)
-        except Exception:
-            pass
-
-        time.sleep(2.5)
-        try:
-            init_cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
-            for c in init_cookies:
-                if c.get("name") == "web_session" and c.get("value") and not auth_hint["confirmed"]:
-                    checked_sessions.add(c["value"])
-            initial_settled = True
-        except Exception:
-            pass
-
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            if not browser.is_connected() or page.is_closed():
-                print(json.dumps({"ok": False, "cancelled": True, "error": "浏览器窗口已关闭，未完成小红书登录授权"}), flush=True)
-                return
-            try:
-                cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
-                ws = next((c["value"] for c in cookies if c.get("name") == "web_session" and c.get("value")), "")
-                has_id_tok = any(c.get("name") == "id_token" and c.get("value") for c in cookies)
-                should_probe = bool(ws) and (auth_hint["confirmed"] or has_id_tok or (initial_settled and ws not in checked_sessions))
-                if should_probe:
-                    checked_sessions.add(ws)
-                    auth_hint["confirmed"] = False
-                    time.sleep(1.0)
-                    cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
-                    storage_map = {}
-                    try:
-                        storage_map = page.evaluate(
-                            "() => ({ b1: localStorage.getItem('b1') || '', webSsk: localStorage.getItem('webSsk') || '' })"
-                        ) or {}
-                    except Exception:
-                        storage_map = {}
-                    try:
-                        imported = try_import(cookies, storage_map)
-                        if imported.get("success"):
-                            try:
-                                browser.close()
-                            except Exception:
-                                pass
-                            print(json.dumps({"ok": True, "data": imported.get("data") or {}}), flush=True)
-                            return
-                    except Exception:
-                        pass
-            except Exception:
-                if not browser.is_connected() or page.is_closed():
+            deadline = time.monotonic() + timeout_sec
+            while time.monotonic() < deadline:
+                if browser_proc.poll() is not None or not browser.is_connected() or len(context.pages) == 0:
                     print(json.dumps({"ok": False, "cancelled": True, "error": "浏览器窗口已关闭，未完成小红书登录授权"}), flush=True)
                     return
-            time.sleep(1.5)
+                try:
+                    active_page = context.pages[0]
+                    cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+                    ws = next((c["value"] for c in cookies if c.get("name") == "web_session" and c.get("value")), "")
+                    has_id_tok = any(c.get("name") == "id_token" and c.get("value") for c in cookies)
+                    should_probe = bool(ws) and (auth_hint["confirmed"] or has_id_tok or (initial_settled and ws not in checked_sessions))
+                    if should_probe:
+                        checked_sessions.add(ws)
+                        auth_hint["confirmed"] = False
+                        time.sleep(1.0)
+                        cookies = context.cookies(["https://www.xiaohongshu.com", "https://edith.xiaohongshu.com"])
+                        storage_map = {}
+                        try:
+                            storage_map = active_page.evaluate(
+                                "() => ({ b1: localStorage.getItem('b1') || '', webSsk: localStorage.getItem('webSsk') || '' })"
+                            ) or {}
+                        except Exception:
+                            storage_map = {}
+                        try:
+                            imported = try_import(cookies, storage_map)
+                            if imported.get("success"):
+                                print(json.dumps({"ok": True, "data": imported.get("data") or {}}), flush=True)
+                                return
+                        except Exception:
+                            pass
+                except Exception:
+                    if browser_proc.poll() is not None or not browser.is_connected() or len(context.pages) == 0:
+                        print(json.dumps({"ok": False, "cancelled": True, "error": "浏览器窗口已关闭，未完成小红书登录授权"}), flush=True)
+                        return
+                time.sleep(1.2)
 
-        try:
-            browser.close()
-        except Exception:
-            pass
-        print(json.dumps({"ok": False, "expired": True, "error": "浏览器登录等待超时，请重试"}), flush=True)
+            print(json.dumps({"ok": False, "expired": True, "error": "浏览器登录等待超时，请重试"}), flush=True)
+    finally:
+        cleanup_proc_and_dir(browser_proc, profile_dir)
+
 
 if __name__ == "__main__":
     try:
@@ -869,6 +1011,35 @@ if __name__ == "__main__":
     except Exception as exc:
         print(json.dumps({"ok": False, "error": f"本机浏览器辅助登录异常: {type(exc).__name__}"}), flush=True)
 """
+
+
+XHS_VISIBLE_BROWSER_SCRIPT = _XHS_VISIBLE_BROWSER_SCRIPT
+
+
+def _can_display_local_gui_window() -> bool:
+    """Return True only when this server process is attached to the user's interactive desktop."""
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            h_desk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+            if not h_desk:
+                return False
+            buf = ctypes.create_unicode_buffer(256)
+            needed = ctypes.c_int(0)
+            if not user32.GetUserObjectInformationW(h_desk, 2, buf, 512, ctypes.byref(needed)):
+                return False
+            return buf.value.strip().lower() == "default"
+        except Exception:
+            return False
+    if sys.platform == "darwin":
+        return True
+    import os
+
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
 
 
 def _resolve_xhs_base_url(request: Request) -> tuple[str, str]:
@@ -901,7 +1072,26 @@ def _local_browser_flow_projection(entry: dict[str, Any]) -> dict[str, Any]:
         "error_code": entry.get("error_code"),
         "error_message": entry.get("error_message"),
         "challenge_url": None,
+        "launch_mode": entry.get("launch_mode", "server_gui"),
+        "login_url": entry.get("login_url"),
+        "helper_command": entry.get("helper_command"),
     }
+
+
+def _terminate_browser_helper_tree(proc: Any) -> None:
+    if proc is None or getattr(proc, "returncode", None) is not None:
+        return
+    pid = getattr(proc, "pid", None)
+    with suppress(Exception):
+        if sys.platform == "win32" and pid:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+        else:
+            proc.terminate()
 
 
 async def _start_xhs_browser_flow(
@@ -914,10 +1104,7 @@ async def _start_xhs_browser_flow(
             old_entry.get("account_ref") == account_ref
             and old_entry.get("state") not in {"succeeded", "failed", "expired", "cancelled"}
         ):
-            proc_old = old_entry.get("proc")
-            if proc_old is not None and proc_old.returncode is None:
-                with suppress(Exception):
-                    proc_old.terminate()
+            _terminate_browser_helper_tree(old_entry.get("proc"))
             old_entry["state"] = "cancelled"
             old_entry["updated_at"] = datetime.now(UTC).isoformat()
 
@@ -926,6 +1113,45 @@ async def _start_xhs_browser_flow(
     now = datetime.now(UTC)
     expires = now + timedelta(seconds=180)
     flow_id = f"xhs-browser-flow-{uuid.uuid4().hex[:16]}"
+
+    if not _can_display_local_gui_window():
+        helper_cmd = (
+            r".\.venv\Scripts\python.exe scripts\xhs_browser_login.py"
+            if sys.platform == "win32"
+            else "python scripts/xhs_browser_login.py"
+        )
+        entry_tab: dict[str, Any] = {
+            "flow_id": flow_id,
+            "service_id": service_id,
+            "platform": "xhs_pc",
+            "account_ref": account_ref,
+            "tenant_id": effective_tenant,
+            "base_url": base_url,
+            "state": "qr_ready",
+            "created_at": now.isoformat(),
+            "expires_at": expires.isoformat(),
+            "updated_at": now.isoformat(),
+            "qr_expires_at": expires.isoformat(),
+            "provider_subject_id": None,
+            "error_code": None,
+            "error_message": None,
+            "proc": None,
+            "launch_mode": "client_tab",
+            "login_url": "https://www.xiaohongshu.com/explore",
+            "helper_command": helper_cmd,
+        }
+        _LOCAL_BROWSER_FLOWS[flow_id] = entry_tab
+        return _local_browser_flow_projection(entry_tab)
+
+    exec_kwargs: dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+    }
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = 1  # SW_SHOWNORMAL
+        exec_kwargs["startupinfo"] = si
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -933,8 +1159,7 @@ async def _start_xhs_browser_flow(
         import_url,
         effective_tenant,
         "180",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        **exec_kwargs,
     )
     entry: dict[str, Any] = {
         "flow_id": flow_id,
@@ -1097,7 +1322,34 @@ async def poll_platform_login(
     idempotency_header: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> Any:
     if flow_id in _LOCAL_BROWSER_FLOWS:
-        return _success(_local_browser_flow_projection(_LOCAL_BROWSER_FLOWS[flow_id]))
+        entry = _LOCAL_BROWSER_FLOWS[flow_id]
+        if entry.get("launch_mode") == "client_tab" and entry.get("state") == "qr_ready":
+            now = datetime.now(UTC)
+            with suppress(Exception):
+                if now > datetime.fromisoformat(str(entry["expires_at"])):
+                    entry["state"] = "expired"
+                    entry["error_code"] = "timeout"
+                    entry["error_message"] = "等待登录同步超时，请重新点击或导入 Cookie"
+                    entry["updated_at"] = now.isoformat()
+            if entry.get("state") == "qr_ready":
+                check_url = (
+                    f"{entry.get('base_url') or 'http://127.0.0.1:8101'}"
+                    f"/v1/accounts/xhs_pc/{entry['account_ref']}?tenant_ref={entry['tenant_id']}"
+                )
+
+                def _probe_upstream_account() -> dict[str, Any]:
+                    with urllib.request.urlopen(check_url, timeout=4) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                with suppress(Exception):
+                    acct_res = await asyncio.to_thread(_probe_upstream_account)
+                    acct_data = (acct_res or {}).get("data") or {}
+                    if str(acct_data.get("status") or "").lower() == "active":
+                        clear_platform_challenge("xhs_pc")
+                        entry["state"] = "succeeded"
+                        entry["provider_subject_id"] = acct_data.get("provider_subject_ref") or "xhs_user"
+                        entry["updated_at"] = now.isoformat()
+        return _success(_local_browser_flow_projection(entry))
 
     async def operation() -> Any:
         service = _service(request)
@@ -1184,10 +1436,7 @@ async def cancel_platform_login(
 ) -> Any:
     if flow_id in _LOCAL_BROWSER_FLOWS:
         entry = _LOCAL_BROWSER_FLOWS[flow_id]
-        proc = entry.get("proc")
-        if proc is not None and proc.returncode is None:
-            with suppress(Exception):
-                proc.terminate()
+        _terminate_browser_helper_tree(entry.get("proc"))
         entry["state"] = "cancelled"
         entry["updated_at"] = datetime.now(UTC).isoformat()
         return _success(_local_browser_flow_projection(entry))
@@ -1208,7 +1457,34 @@ async def cancel_platform_login(
 
 async def _login_status(request: Request, flow_id: str, principal_id: str) -> Any:
     if flow_id in _LOCAL_BROWSER_FLOWS:
-        return _success(_local_browser_flow_projection(_LOCAL_BROWSER_FLOWS[flow_id]))
+        entry = _LOCAL_BROWSER_FLOWS[flow_id]
+        if entry.get("launch_mode") == "client_tab" and entry.get("state") == "qr_ready":
+            now = datetime.now(UTC)
+            with suppress(Exception):
+                if now > datetime.fromisoformat(str(entry["expires_at"])):
+                    entry["state"] = "expired"
+                    entry["error_code"] = "timeout"
+                    entry["error_message"] = "等待登录同步超时，请重新点击或导入 Cookie"
+                    entry["updated_at"] = now.isoformat()
+            if entry.get("state") == "qr_ready":
+                check_url = (
+                    f"{entry.get('base_url') or 'http://127.0.0.1:8101'}"
+                    f"/v1/accounts/xhs_pc/{entry['account_ref']}?tenant_ref={entry['tenant_id']}"
+                )
+
+                def _probe_upstream_account() -> dict[str, Any]:
+                    with urllib.request.urlopen(check_url, timeout=4) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                with suppress(Exception):
+                    acct_res = await asyncio.to_thread(_probe_upstream_account)
+                    acct_data = (acct_res or {}).get("data") or {}
+                    if str(acct_data.get("status") or "").lower() == "active":
+                        clear_platform_challenge("xhs_pc")
+                        entry["state"] = "succeeded"
+                        entry["provider_subject_id"] = acct_data.get("provider_subject_ref") or "xhs_user"
+                        entry["updated_at"] = now.isoformat()
+        return _success(_local_browser_flow_projection(entry))
 
     async def operation() -> Any:
         service = _service(request)
@@ -1362,6 +1638,12 @@ async def _inspect_connector_status(
         channels = s.get("channels", [])
         platform = channels[0] if channels else "mcp"
         is_ctrip = sid == "xiecheng" or "ctrip" in channels or "携程" in s.get("name", "")
+        is_geo = (
+            sid in ("gd-mcp-service", "gd-mcp", "amap")
+            or "geo" in channels
+            or "amap" in channels
+            or any(kw in s.get("name", "") for kw in ("高德", "地理"))
+        )
 
         is_authenticated = False
         account_status = "unknown"
@@ -1369,7 +1651,7 @@ async def _inspect_connector_status(
         account_alias = None
         account_challenge_url: str | None = get_platform_challenge_url(platform)
 
-        if is_ctrip:
+        if is_ctrip or is_geo:
             is_authenticated = service_online
             account_status = "active" if service_online else "offline"
             account_health = "healthy" if service_online else "offline"

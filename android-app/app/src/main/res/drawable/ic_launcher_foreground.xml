@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Clean stylized compass + cloche dome emblem -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28c-13.25,0 -24,10.75 -24,24h48c0,-13.25 -10.75,-24 -24,-24zM50,22h8v4h-8zM26,56h56v5H26z" />
+    <path
+        android:fillColor="#F97316"
+        android:pathData="M54,66l8,14l-8,-3.5l-8,3.5z" />
+</vector>

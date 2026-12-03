@@ -306,9 +306,10 @@ class XHSFoodResponse:
     summary: str = ""
     research_metadata: Dict[str, Any] = field(default_factory=dict)
     gaps: List[Dict[str, Any]] = field(default_factory=list)
+    spatial_plan: Optional[Dict[str, Any]] = None
 
     def to_dict(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "status": self.status,
             "recommendations": [r.to_dict() for r in self.recommendations],
             "filtered_count": self.filtered_count,
@@ -318,3 +319,6 @@ class XHSFoodResponse:
             "researchMetadata": self.research_metadata,
             "gaps": self.gaps,
         }
+        if self.spatial_plan is not None:
+            payload["spatialPlan"] = self.spatial_plan
+        return payload

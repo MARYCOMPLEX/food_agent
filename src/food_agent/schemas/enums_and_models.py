@@ -132,6 +132,8 @@ class ConversationContext:
     last_summary: str = ""
     session_id: str = ""
     subject_key: str = ""
+    pinned_shops: list[dict[str, Any]] = field(default_factory=list)
+    last_spatial_plan: dict[str, Any] | None = None
 
     def add_user_message(self, content: str) -> None:
         self.conversation_history.append({"role": "user", "content": content})

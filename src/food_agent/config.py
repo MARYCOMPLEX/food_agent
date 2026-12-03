@@ -50,6 +50,13 @@ class Settings(BaseSettings):
     search_max_restaurants: int = 10
     shop_profile_refresh_hours: int = 168
     shop_profile_partial_retry_hours: int = 12
+    shared_xhs_cache_enabled: bool = True
+    shared_xhs_note_ttl_hours: int = 336
+    shared_xhs_pool_ttl_hours: int = 72
+    shared_xhs_pool_min_comments: int = 25
+    shared_geo_cache_enabled: bool = True
+    shared_geo_place_ttl_days: int = 180
+    shared_geo_route_ttl_days: int = 14
 
     # ---------- Concurrency ----------
     analyze_concurrency: int = 5

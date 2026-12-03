@@ -3234,6 +3234,15 @@ components:
           - type: 'null'
           title: History
           description: 会话历史记录（多轮对话上下文）
+        pinnedShops:
+          anyOf:
+          - items:
+              additionalProperties: true
+              type: object
+            type: array
+          - type: 'null'
+          title: Pinnedshops
+          description: 用户加入行程备选篮的候选门店列表（含坐标、营业时间、排队与口碑摘要）
       type: object
       title: UnifiedSearchRequest
       description: 'POST /v1/search/ 统一请求体.

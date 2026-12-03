@@ -941,20 +941,26 @@ def build_composition_root(
         )
 
         class _FastStructuredModelGateway:
-            """Cap reasoning effort for structured Planner/Critic JSON calls on DeepSeek."""
+            """Cap reasoning effort and raise output token ceiling for structured Planner/Critic JSON calls."""
 
             async def generate(self, request: Any) -> Any:
+                try:
+                    configured_llm.get_llm()
+                except Exception:
+                    pass
                 active_name = configured_llm.active_model_name.casefold()
                 opts = dict(getattr(request, "provider_options", {}) or {})
-                if (
-                    "deepseek" in active_name
-                    and "reasoning_effort" not in opts
-                    and hasattr(request, "model_copy")
-                ):
-                    opts["reasoning_effort"] = "low"
-                    opts.setdefault("temperature", 0.1)
-                    opts.setdefault("max_tokens", 8192)
-                    request = request.model_copy(update={"provider_options": opts})
+                if hasattr(request, "model_copy"):
+                    updates: dict[str, Any] = {}
+                    if "deepseek" in active_name and "reasoning_effort" not in opts:
+                        opts["reasoning_effort"] = "low"
+                        opts.setdefault("temperature", 0.1)
+                    if not active_name.startswith(("gpt-5", "o1", "o3", "o4")):
+                        opts.setdefault("max_tokens", 12288)
+                    updates["provider_options"] = opts
+                    if getattr(request, "max_tokens", None) is None or int(getattr(request, "max_tokens", 0) or 0) < 12288:
+                        updates["max_tokens"] = 12288
+                    request = request.model_copy(update=updates)
                 return await base_gateway.generate(request)
 
         model_gateway = _FastStructuredModelGateway()
@@ -969,6 +975,14 @@ def build_composition_root(
             profiles=profile_repository,
             evidence=evidence_ledger,
             max_rounds=5,
+            budget={
+                "max_iterations": 6,
+                "max_actions": 48,
+                "max_tool_calls": 48,
+                "max_cost_units": 200.0,
+                "max_tokens": 600_000,
+                "max_observations": 240,
+            },
             max_concurrency=getattr(get_settings(), "analyze_concurrency", 3),
             capabilities=None,
             observation_port=observation_port,

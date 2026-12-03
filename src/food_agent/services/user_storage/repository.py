@@ -7,6 +7,9 @@ from typing import Any
 
 from loguru import logger
 
+from food_agent.contracts.edge_mcp import contains_forbidden_credential_key
+from food_agent.services.edge_mcp.gate_b_policy import SharedCacheGateBPolicy
+
 from .converters import DIANPING_CITY_ID_MAP, normalize_dianping_city, sanitize_star_rating
 from .models import Favorite, Restaurant, SearchHistory, generate_restaurant_hash
 from .search_results import parse_uuid_silent
@@ -101,6 +104,22 @@ class RepositoryMixin:
         if not name:
             logger.error("Restaurant name is required")
             return None
+        # P1 #12 Gate B guard on shared `restaurants` writes:
+        # 1) Never allow forbidden credentials into restaurants table.
+        # 2) Strip unverified raw third-party scrape dumps (`source_payload`) when Gate B disallows shared dianping retention.
+        leaked_cred = contains_forbidden_credential_key(restaurant_data)
+        if leaked_cred is not None:
+            logger.warning(f"Blocked upsert_restaurant due to forbidden credential key: {leaked_cred}")
+            return None
+        gate_b_dp = SharedCacheGateBPolicy().evaluate(
+            "dianping",
+            {
+                "shop_id": str(restaurant_data.get("id") or name),
+                "name": str(name),
+                "city": str(restaurant_data.get("city") or ""),
+            },
+        )
+        allow_raw_source_dump = gate_b_dp.allow_shared_all_layers
         tel = restaurant_data.get("tel")
         if isinstance(tel, list):
             tel = "; ".join(tel) if tel else None
@@ -233,7 +252,7 @@ class RepositoryMixin:
                     json.dumps(restaurant_data.get("promotions", []), ensure_ascii=False),
                     json.dumps(restaurant_data.get("profileMetadata") or restaurant_data.get("profile_metadata", {}), ensure_ascii=False),
                     json.dumps(restaurant_data.get("profileGaps") or restaurant_data.get("profile_gaps", []), ensure_ascii=False),
-                    json.dumps(restaurant_data.get("sourcePayload") or restaurant_data.get("source_payload"), ensure_ascii=False, default=str) if restaurant_data.get("sourcePayload") is not None or restaurant_data.get("source_payload") is not None else None,
+                    json.dumps(restaurant_data.get("sourcePayload") or restaurant_data.get("source_payload"), ensure_ascii=False, default=str) if allow_raw_source_dump and (restaurant_data.get("sourcePayload") is not None or restaurant_data.get("source_payload") is not None) else None,
                     restaurant_data.get("sourceUpdatedAt") or restaurant_data.get("source_updated_at"),
                     restaurant_data.get("profileFetchedAt") or restaurant_data.get("profile_fetched_at"),
                     restaurant_data.get("profileRefreshStatus") or restaurant_data.get("profile_refresh_status"),

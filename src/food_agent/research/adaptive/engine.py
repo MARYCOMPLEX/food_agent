@@ -15,6 +15,8 @@ from pydantic import ConfigDict, Field, PrivateAttr, field_validator
 from food_agent.contracts import (
     ContractModel,
     ContractPayload,
+    EdgeTurnContext,
+    ExecutionTarget,
     InvestigationBudget,
     Objective,
     PlanProposal,
@@ -23,6 +25,11 @@ from food_agent.contracts import (
     ResearchOutcome,
     SourceCall,
     Termination,
+    bind_edge_turn_context,
+    get_edge_mcp_runtime,
+    get_edge_turn_context,
+    negotiate_capability,
+    resolve_edge_capability_spec,
 )
 from food_agent.contracts import (
     InvestigationState as CanonicalInvestigationState,
@@ -246,6 +253,8 @@ class InvestigationLoop:
 
     async def _run_loop(self, request: InvestigationRequest, scheduler: ActionScheduler) -> None:
         state = cast(InvestigationState, self._state)
+        edge_ctx = get_edge_turn_context()
+        edge_runtime = get_edge_mcp_runtime() if edge_ctx is not None else None
         for round_index in range(self.max_rounds):
             if self._model_budget_dimensions(scheduler):
                 self._finish_budget(scheduler, round_index)
@@ -258,29 +267,50 @@ class InvestigationLoop:
             # feeding that legacy shape back into the next planner loses the
             # disposition (`decision`) and creates two competing vocabularies.
             previous_critique = state.critique
-            try:
-                plan = await self._plan(
-                    request.goal,
-                    state=state,
-                    run_id=request.run_id,
-                    round_index=round_index,
-                    mode=mode,
-                    critique=previous_critique,
-                    tool_capabilities=self._tool_capabilities,
-                    tool_snapshot_ref=self._tool_snapshot_ref,
+
+            frozen_ckpt: dict[str, Any] | None = None
+            if edge_ctx is not None and edge_runtime is not None:
+                frozen_ckpt = await edge_runtime.get_round_checkpoint(
+                    edge_ctx.task_id, edge_ctx.turn_id, round_index
                 )
-                await scheduler.record_usage(plan.raw_output)
-            except Exception as exc:  # noqa: BLE001 - model boundary becomes typed gap
-                self._append_gap(
-                    self._model_gap("planner", exc),
-                )
-                self._finish_state(
-                    status=InvestigationStatus.PARTIAL if self._has_evidence() else InvestigationStatus.FAILED,
-                    outcome=self._outcome_for_state(),
-                    reason="planner model failed",
-                    continuation={"round_index": round_index, "model_error": True},
-                )
-                return
+
+            plan: PlannerDecision
+            frozen_run_id = request.run_id
+            if frozen_ckpt is not None:
+                plan_meta = (frozen_ckpt.get("plan_json") or {}).get("metadata") or {}
+                saved_plan_raw = plan_meta.get("planner_decision")
+                frozen_run_id = str(plan_meta.get("run_id") or request.run_id)
+                if isinstance(saved_plan_raw, Mapping):
+                    plan = PlannerDecision.model_validate(saved_plan_raw)
+                else:
+                    plan = parse_planner_decision(
+                        {"actions": []}, run_id=frozen_run_id, round_index=round_index
+                    )
+            else:
+                try:
+                    plan = await self._plan(
+                        request.goal,
+                        state=state,
+                        run_id=request.run_id,
+                        round_index=round_index,
+                        mode=mode,
+                        critique=previous_critique,
+                        tool_capabilities=self._tool_capabilities,
+                        tool_snapshot_ref=self._tool_snapshot_ref,
+                    )
+                    await scheduler.record_usage(plan.raw_output)
+                except Exception as exc:  # noqa: BLE001 - model boundary becomes typed gap
+                    self._append_gap(
+                        self._model_gap("planner", exc),
+                    )
+                    self._finish_state(
+                        status=InvestigationStatus.PARTIAL if self._has_evidence() else InvestigationStatus.FAILED,
+                        outcome=self._outcome_for_state(),
+                        reason="planner model failed",
+                        continuation={"round_index": round_index, "model_error": True},
+                    )
+                    return
+
             self._append_gaps(plan.gaps)
             try:
                 canonical_plan = self._canonical_plan(plan, request, round_index)
@@ -305,7 +335,7 @@ class InvestigationLoop:
                     continuation={"round_index": round_index, "planner_stop": True},
                 )
                 return
-            actions = self._normalize_actions(plan.all_actions, request.run_id, round_index)
+            actions = self._normalize_actions(plan.all_actions, frozen_run_id, round_index)
             if not actions:
                 self._finish_state(
                     status=InvestigationStatus.PARTIAL if self._has_evidence() else InvestigationStatus.EMPTY,
@@ -314,13 +344,162 @@ class InvestigationLoop:
                     continuation={"round_index": round_index, "no_actions": True},
                 )
                 return
-            wave = await scheduler.execute(
-                actions,
-                round_index=round_index,
-                context=self._execution_context(
-                    request, cast(InvestigationState, self._state)
-                ),
-            )
+
+            # Fast-path replay for already ROUND_COMPLETED checkpoints after Worker restart
+            if (
+                frozen_ckpt is not None
+                and edge_ctx is not None
+                and edge_runtime is not None
+                and frozen_ckpt.get("status") == "ROUND_COMPLETED"
+            ):
+                obs_map = await edge_runtime.list_step_observations(
+                    edge_ctx.task_id, edge_ctx.turn_id, round_index
+                )
+                replayed_obs = tuple(
+                    self._deserialize_persisted_observation(item, round_index)
+                    for _, item in sorted(obs_map.items())
+                )
+                wave = WaveResult(
+                    round_index=round_index,
+                    observations=replayed_obs,
+                    budget_usage=scheduler.usage,
+                )
+                self._observe_wave(wave)
+                raw_crit = frozen_ckpt.get("critique_json") or {}
+                critique = (
+                    CriticDecision.model_validate(raw_crit)
+                    if isinstance(raw_crit, Mapping) and raw_crit
+                    else CriticDecision(stop=False, reason="replayed round checkpoint")
+                )
+                self._append_gaps(critique.gaps)
+                self._append_findings(critique)
+                self._set_canonical_critique(critique, wave, round_index)
+                self._record_round(round_index, plan, wave, critique)
+                if critique.stop:
+                    self._finish_state(
+                        status=InvestigationStatus.STOPPED,
+                        outcome=self._outcome_for_state(),
+                        reason=critique.reason or "critic requested stop",
+                        continuation={"round_index": round_index, "critic_stop": True},
+                    )
+                    return
+                if not critique.replan_required and not critique.appended_actions:
+                    self._finish_state(
+                        status=InvestigationStatus.COMPLETED if self._has_evidence() and not self._has_failures() else InvestigationStatus.PARTIAL,
+                        outcome=self._outcome_for_state(),
+                        reason=critique.reason or "critic found no further action",
+                        continuation={"round_index": round_index, "no_replan": True},
+                    )
+                    return
+                continue
+
+            # Freeze round checkpoint + edge calls in PG atomically BEFORE dispatching steps!
+            step_meta_by_action: dict[str, dict[str, Any]] = {}
+            frozen_call_ids: dict[str, str] = {}
+            if edge_ctx is not None and edge_runtime is not None:
+                if frozen_ckpt is None:
+                    planned_step_dicts = self._build_edge_planned_steps(
+                        actions,
+                        edge_ctx=edge_ctx,
+                        round_index=round_index,
+                        scheduler=scheduler,
+                    )
+                    frozen_ckpt = await edge_runtime.freeze_round_and_enqueue_calls(
+                        task_id=edge_ctx.task_id,
+                        turn_id=edge_ctx.turn_id,
+                        round_index=round_index,
+                        session_id=edge_ctx.session_id,
+                        target_device_id=edge_ctx.executor_device_id,
+                        plan_metadata={
+                            "run_id": frozen_run_id,
+                            "planner_decision": plan.model_dump(mode="json"),
+                        },
+                        steps=planned_step_dicts,
+                    )
+                for s_item in (frozen_ckpt.get("plan_json") or {}).get("steps") or ():
+                    if isinstance(s_item, Mapping) and s_item.get("action_id"):
+                        aid = str(s_item["action_id"])
+                        step_meta_by_action[aid] = dict(s_item)
+                        if s_item.get("call_id"):
+                            frozen_call_ids[aid] = str(s_item["call_id"])
+
+                existing_step_obs = await edge_runtime.list_step_observations(
+                    edge_ctx.task_id, edge_ctx.turn_id, round_index
+                )
+                replayed_list: list[ActionObservation] = []
+                pending_actions: list[Any] = []
+                for act in actions:
+                    aid = str(getattr(act, "action_id", "") or "")
+                    s_info = step_meta_by_action.get(aid)
+                    sid_step = str(s_info["step_id"]) if s_info else ""
+                    if sid_step and sid_step in existing_step_obs:
+                        replayed_list.append(
+                            self._deserialize_persisted_observation(
+                                existing_step_obs[sid_step], round_index
+                            )
+                        )
+                    else:
+                        pending_actions.append(act)
+
+                round_edge_ctx = edge_ctx.model_copy(
+                    update={"frozen_step_call_ids": frozen_call_ids}
+                )
+                with bind_edge_turn_context(round_edge_ctx):
+                    if pending_actions:
+                        exec_wave = await scheduler.execute(
+                            pending_actions,
+                            round_index=round_index,
+                            context=self._execution_context(
+                                request, cast(InvestigationState, self._state)
+                            ),
+                        )
+                    else:
+                        exec_wave = WaveResult(
+                            round_index=round_index,
+                            observations=(),
+                            budget_usage=scheduler.usage,
+                        )
+
+                # Durably persist each newly executed step observation deduplicated by step_id
+                for obs in exec_wave.observations:
+                    s_info = step_meta_by_action.get(obs.action_id)
+                    sid_step = str(s_info["step_id"]) if s_info else f"{edge_ctx.task_id}:{edge_ctx.turn_id}:r{round_index}:{obs.action_id}"
+                    exec_target = str(s_info.get("execution_target") or "cloud_mcp") if s_info else "cloud_mcp"
+                    call_id = str(s_info["call_id"]) if (s_info and s_info.get("call_id")) else None
+                    res_status = "ok_with_data" if obs.completed else "error"
+                    if isinstance(obs.raw_return, SourceCall):
+                        meta_rs = obs.raw_return.metadata.get("result_status") if isinstance(obs.raw_return.metadata, Mapping) else None
+                        if meta_rs:
+                            res_status = str(meta_rs)
+                    await edge_runtime.record_step_observation(
+                        task_id=edge_ctx.task_id,
+                        turn_id=edge_ctx.turn_id,
+                        round_index=round_index,
+                        step_id=sid_step,
+                        execution_target=exec_target,
+                        call_id=call_id,
+                        result_status=res_status,
+                        observation=self._serialize_observation_for_checkpoint(obs),
+                    )
+
+                merged_by_id: dict[str, ActionObservation] = {
+                    item.action_id: item for item in replayed_list
+                }
+                for item in exec_wave.observations:
+                    merged_by_id.setdefault(item.action_id, item)
+                wave = WaveResult(
+                    round_index=round_index,
+                    observations=tuple(merged_by_id.values()),
+                    budget_usage=exec_wave.budget_usage,
+                )
+            else:
+                wave = await scheduler.execute(
+                    actions,
+                    round_index=round_index,
+                    context=self._execution_context(
+                        request, cast(InvestigationState, self._state)
+                    ),
+                )
             self._observe_wave(wave)
             if self._budget_dimensions(scheduler):
                 self._finish_budget(scheduler, round_index)
@@ -348,6 +527,13 @@ class InvestigationLoop:
             self._append_findings(critique)
             self._set_canonical_critique(critique, wave, round_index)
             self._record_round(round_index, plan, wave, critique)
+            if edge_ctx is not None and edge_runtime is not None:
+                await edge_runtime.mark_round_completed(
+                    task_id=edge_ctx.task_id,
+                    turn_id=edge_ctx.turn_id,
+                    round_index=round_index,
+                    critique=critique.model_dump(mode="json"),
+                )
             if self._budget_dimensions(scheduler):
                 self._finish_budget(scheduler, round_index)
                 return
@@ -384,6 +570,168 @@ class InvestigationLoop:
             outcome=self._outcome_for_state(),
             reason="maximum investigation rounds reached",
             continuation={"max_rounds": self.max_rounds, "next_round": self.max_rounds},
+        )
+
+    def _build_edge_planned_steps(
+        self,
+        actions: Sequence[Any],
+        *,
+        edge_ctx: EdgeTurnContext,
+        round_index: int,
+        scheduler: ActionScheduler,
+    ) -> list[dict[str, Any]]:
+        """Negotiate each action in the round and produce durable PlannedStepSpec dicts."""
+        tool_port = scheduler.tool_port
+        supports_cloud_fn = getattr(tool_port, "supports_cloud_capability", None)
+        steps: list[dict[str, Any]] = []
+        for idx, act in enumerate(actions):
+            action_id = str(getattr(act, "action_id", "") or f"r{round_index}_s{idx}")
+            cap = str(
+                getattr(act, "capability", None)
+                or getattr(act, "tool", None)
+                or getattr(act, "kind", None)
+                or ""
+            ).strip()
+            raw_inputs = (
+                getattr(act, "inputs", None)
+                or getattr(act, "arguments", None)
+                or getattr(act, "params", None)
+                or {}
+            )
+            args_dict = dict(raw_inputs) if isinstance(raw_inputs, Mapping) else {}
+            step_id = f"{edge_ctx.task_id}:{edge_ctx.turn_id}:r{round_index}:s{idx}"
+
+            platform_hint = str(
+                getattr(act, "source", None)
+                or args_dict.get("source")
+                or args_dict.get("platform")
+                or ""
+            ).strip().lower()
+            norm_cap = cap
+            for pfx in ("xhs_pc", "xhs", "dianping", "dp", "ctrip", "geo"):
+                if norm_cap.startswith(pfx + "."):
+                    if not platform_hint:
+                        platform_hint = pfx
+                    norm_cap = norm_cap[len(pfx) + 1 :]
+                    break
+            if not platform_hint:
+                if norm_cap in {"notes.search", "notes.detail", "comments.search"}:
+                    platform_hint = "xhs_pc"
+                elif norm_cap in {"places.search", "places.detail", "reviews.search"}:
+                    platform_hint = "dianping"
+                elif norm_cap.startswith("ctrip"):
+                    platform_hint = "ctrip"
+                elif norm_cap.startswith("geo."):
+                    platform_hint = "geo"
+
+            spec = resolve_edge_capability_spec(
+                platform=platform_hint,
+                planner_capability=norm_cap,
+                edge_capability_id=cap,
+            )
+            if spec is not None and edge_ctx.executor_device_id:
+                cloud_available = (
+                    bool(supports_cloud_fn(spec.platform, spec.planner_capability))
+                    if callable(supports_cloud_fn)
+                    else True
+                )
+                negotiated = negotiate_capability(
+                    spec.edge_capability_id,
+                    server_supported_versions=spec.supported_versions,
+                    client_capabilities=edge_ctx.client_capabilities,
+                    cloud_available=cloud_available,
+                    fallback_allowed=spec.fallback_allowed,
+                    prefer_cloud=spec.prefer_cloud,
+                )
+                if negotiated.execution_target == ExecutionTarget.CLIENT_EDGE:
+                    steps.append(
+                        {
+                            "step_id": step_id,
+                            "action_id": action_id,
+                            "capability_id": spec.edge_capability_id,
+                            "execution_target": "client_edge",
+                            "schema_version": negotiated.schema_version or "1.0",
+                            "canonical_args": _json_safe(args_dict),
+                            "fallback_allowed": spec.fallback_allowed,
+                            "exec_window_seconds": spec.exec_window_seconds,
+                        }
+                    )
+                    continue
+
+            steps.append(
+                {
+                    "step_id": step_id,
+                    "action_id": action_id,
+                    "capability_id": spec.edge_capability_id if spec is not None else cap,
+                    "execution_target": "cloud_mcp",
+                    "schema_version": "1.0",
+                    "canonical_args": _json_safe(args_dict),
+                    "fallback_allowed": False,
+                    "exec_window_seconds": 20,
+                }
+            )
+        return steps
+
+    def _serialize_observation_for_checkpoint(self, obs: ActionObservation) -> dict[str, Any]:
+        raw_ret = obs.raw_return
+        if isinstance(raw_ret, SourceCall):
+            raw_ser: Any = {"__source_call__": raw_ret.model_dump(mode="json")}
+        else:
+            raw_ser = _json_safe(raw_ret)
+        return {
+            "action_id": obs.action_id,
+            "idempotency_key": obs.idempotency_key,
+            "kind": obs.kind,
+            "capability": obs.capability,
+            "round_index": obs.round_index,
+            "status": obs.status.value,
+            "success": obs.success,
+            "result": _json_safe(obs.result),
+            "raw_return": raw_ser,
+            "evidence_refs": list(obs.evidence_refs),
+            "gap": obs.gap.model_dump(mode="json") if obs.gap is not None else None,
+            "metadata": _json_safe(obs.metadata),
+            "tool_calls": obs.tool_calls,
+            "tokens_used": obs.tokens_used,
+            "cost_units": obs.cost_units,
+        }
+
+    def _deserialize_persisted_observation(
+        self,
+        row: Mapping[str, Any],
+        round_index: int,
+    ) -> ActionObservation:
+        payload = row.get("observation") if isinstance(row.get("observation"), Mapping) else {}
+        raw_ser = payload.get("raw_return")
+        raw_ret: Any = raw_ser
+        if isinstance(raw_ser, Mapping) and "__source_call__" in raw_ser:
+            try:
+                raw_ret = SourceCall.model_validate(raw_ser["__source_call__"])
+            except Exception:
+                raw_ret = raw_ser["__source_call__"]
+        gap_obj = None
+        if isinstance(payload.get("gap"), Mapping):
+            try:
+                gap_obj = ResearchGap.model_validate(payload["gap"])
+            except Exception:
+                gap_obj = None
+        action_id = str(payload.get("action_id") or row.get("step_id") or f"replayed:{round_index}")
+        return ActionObservation(
+            action_id=action_id,
+            idempotency_key=str(payload.get("idempotency_key") or action_id),
+            kind=str(payload.get("kind") or "generic"),
+            capability=str(payload.get("capability") or "generic"),
+            round_index=int(payload.get("round_index", round_index)),
+            status=ActionStatus(str(payload.get("status") or ActionStatus.COMPLETED.value)),
+            success=bool(payload.get("success", True)),
+            result=payload.get("result"),
+            raw_return=raw_ret,
+            evidence_refs=tuple(str(r) for r in (payload.get("evidence_refs") or ()) if str(r)),
+            gap=gap_obj,
+            metadata=dict(payload.get("metadata") or {}),
+            tool_calls=int(payload.get("tool_calls") or 0),
+            tokens_used=int(payload.get("tokens_used") or 0),
+            cost_units=float(payload.get("cost_units") or 0.0),
         )
 
     def _budget_dimensions(self, scheduler: ActionScheduler) -> tuple[str, ...]:

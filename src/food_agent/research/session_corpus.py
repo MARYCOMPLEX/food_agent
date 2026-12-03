@@ -1187,6 +1187,8 @@ def build_session_memory_digest(
         return {"available": False}
 
     category_counts: dict[str, int] = {}
+    district_counts: dict[str, int] = {}
+    area_counts: dict[str, int] = {}
     candidate_preview: list[dict[str, Any]] = []
     for cdict in corpus.candidates[:35]:
         if cdict.get("polarity") == "avoid":
@@ -1198,20 +1200,35 @@ def build_session_memory_digest(
         prof = corpus.profiles.get(bkey) or {}
         cat = str(cdict.get("inferred_category") or prof.get("category") or "综合餐饮").strip()
         category_counts[cat] = category_counts.get(cat, 0) + 1
+        d_hints = [str(d).strip() for d in (cdict.get("district_hints") or ()) if str(d).strip()]
+        res_dist = str(cdict.get("resolved_district") or prof.get("district") or (d_hints[0] if d_hints else "")).strip()
+        if res_dist:
+            district_counts[res_dist] = district_counts.get(res_dist, 0) + 1
         area = str(
-            (cdict.get("landmark_hints") or cdict.get("district_hints") or [prof.get("region") or ""])[0]
+            (cdict.get("landmark_hints") or [prof.get("business_area") or prof.get("region") or ""] or d_hints)[0]
             or ""
-        )
-        candidate_preview.append(
-            {
-                "shop": c_brand,
-                "category": cat,
-                "area": area[:16],
-                "dishes": list(cdict.get("recommended_dishes") or prof.get("recommended_dishes") or ())[:3],
-                "mentions": max(len(cdict.get("evidence_quotes") or ()), 1),
-                "has_dianping": bool(prof.get("rating") or prof.get("average_price")),
-            }
-        )
+        ).strip()
+        if area and area != res_dist:
+            area_counts[area[:20]] = area_counts.get(area[:20], 0) + 1
+        addr = str(prof.get("address") or "").strip()
+        lng = prof.get("longitude")
+        lat = prof.get("latitude")
+        entry_preview: dict[str, Any] = {
+            "shop": c_brand,
+            "category": cat,
+            "district": res_dist or None,
+            "area": area[:20] or None,
+            "address": addr[:36] or None,
+            "dishes": list(cdict.get("recommended_dishes") or prof.get("recommended_dishes") or ())[:3],
+            "mentions": max(len(cdict.get("evidence_quotes") or ()), 1),
+            "has_dianping": bool(prof.get("rating") or prof.get("average_price")),
+        }
+        if lng and lat:
+            entry_preview["location_coord"] = f"{lng},{lat}"
+        candidate_preview.append(entry_preview)
+
+    top_districts = [k for k, _ in sorted(district_counts.items(), key=lambda kv: kv[1], reverse=True)[:4]]
+    top_areas = [k for k, _ in sorted(area_counts.items(), key=lambda kv: kv[1], reverse=True)[:6]]
 
     city_switched = bool(
         corpus.target_city
@@ -1221,15 +1238,20 @@ def build_session_memory_digest(
     return {
         "available": not city_switched,
         "usage_rule": (
-            "重要：session_memory 仅为工作记忆摘要索引，其中的门店不会自动进入本轮推荐卡片！"
-            "凡需在本轮结果中保留、筛选或对比历史会话中的任何门店（包括『保留旧店 + 额外搜新店』的混合场景），"
-            "Planner 必须显式调用 session.corpus_search 或 session.shop_dossier 工具将其载入本轮证据流！"
+            "重要：session_memory 仅为工作记忆摘要索引，其中的门店不会自动进入本轮推荐流！"
+            "凡需在本轮结果中筛选、复用、对比历史会话门店，或基于历史门店位置去找周边酒店/规划通勤路线，"
+            "Planner 必须调用 session.corpus_search 或 session.shop_dossier 提取目标门店及其空间位置分布，"
+            "并结合本轮诉求自由串联 ctrip_hotel_search / ctrip_hotel_reviews / geo.distance_matrix / geo.route_plan 等工具！"
         ),
         "corpus_city": corpus.target_city,
         "active_target_city": context.target_city or corpus.target_city,
         "city_switched": city_switched,
         "target_city": corpus.target_city or context.target_city,
-        "target_district": corpus.target_district,
+        "target_district": corpus.target_district or (top_districts[0] if top_districts else ""),
+        "spatial_clusters": {
+            "top_districts": top_districts,
+            "top_areas": top_areas,
+        },
         "prior_queries": list(corpus.turn_queries),
         "previously_shown_shops": list(context.last_recommendations.keys())[:10],
         "excluded_shops": list(context.excluded_shops),
@@ -1461,6 +1483,38 @@ async def execute_session_corpus_tool(
             )
         )
 
+    matched_shops_detail: list[dict[str, Any]] = []
+    dist_counter: dict[str, int] = {}
+    area_counter: dict[str, int] = {}
+    for rec in req_res.recommendations:
+        sp = rec.shop_profile or {}
+        ev_sum = rec.evidence_summary or {}
+        d_val = str(ev_sum.get("resolvedDistrict") or sp.get("district") or "").strip()
+        a_val = str(rec.location or sp.get("business_area") or sp.get("region") or "").strip()
+        addr_val = str(sp.get("address") or rec.location or "").strip()
+        if d_val:
+            dist_counter[d_val] = dist_counter.get(d_val, 0) + 1
+        if a_val and a_val != d_val:
+            area_counter[a_val] = area_counter.get(a_val, 0) + 1
+        lng_v = sp.get("longitude")
+        lat_v = sp.get("latitude")
+        matched_shops_detail.append(
+            {
+                "name": rec.name,
+                "category": str(sp.get("category") or ""),
+                "district": d_val or None,
+                "area": a_val or None,
+                "address": addr_val or None,
+                "longitude": lng_v,
+                "latitude": lat_v,
+                "location_coord": f"{lng_v},{lat_v}" if (lng_v and lat_v) else None,
+                "opening_hours": sp.get("opening_hours") or sp.get("business_hours"),
+                "rating": rec.rating or sp.get("rating"),
+                "average_price": getattr(rec, "average_price", None) or sp.get("average_price"),
+                "dishes": list(rec.features[:4]),
+            }
+        )
+
     call = SourceCall(
         source="xhs",
         operation="comments.search",
@@ -1473,6 +1527,12 @@ async def execute_session_corpus_tool(
             "tool": "session.corpus_search",
             "matched_shop_count": len(matched_cands),
             "matched_shop_names": [c.core_brand for c in matched_cands],
+            "matched_shops_detail": matched_shops_detail,
+            "spatial_summary": {
+                "city": temp_ctx.target_city or corpus.target_city,
+                "top_districts": [k for k, _ in sorted(dist_counter.items(), key=lambda kv: kv[1], reverse=True)[:3]],
+                "top_areas": [k for k, _ in sorted(area_counter.items(), key=lambda kv: kv[1], reverse=True)[:5]],
+            },
             "is_sufficient_alone": req_res.is_sufficient,
             "suggested_supplement_query": req_res.incremental_search_query,
             "direct_answer_notes": req_res.direct_answer_notes,

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import {
   ArrowRight,
   Camera,
+  Check,
   ChevronDown,
   ChevronUp,
   GitCompare,
@@ -9,6 +10,7 @@ import {
   List,
   MapPin,
   MessageSquareQuote,
+  Plus,
   Search,
   Star,
   Store,
@@ -45,6 +47,7 @@ export interface MerchantResultsViewProps {
   recommendations: any[]
   profiles?: any[]
   favorites?: string[]
+  pinnedIds?: string[]
   onOpenProfile?: (
     profile: ResearchProfileViewV1 | null,
     rec: ResearchRecommendationViewV1,
@@ -52,6 +55,11 @@ export interface MerchantResultsViewProps {
   onAddToCompare?: (
     rec: ResearchRecommendationViewV1,
     profile?: ResearchProfileViewV1 | null,
+  ) => void
+  onTogglePin?: (
+    rec: ResearchRecommendationViewV1,
+    profile?: ResearchProfileViewV1 | null,
+    fallbackId?: string,
   ) => void
   onToggleFavorite?: (
     recId: string,
@@ -159,8 +167,10 @@ export function MerchantResultsView({
   recommendations,
   profiles = [],
   favorites = [],
+  pinnedIds = [],
   onOpenProfile,
   onAddToCompare,
+  onTogglePin,
   onToggleFavorite,
   onFollowUpShop,
 }: MerchantResultsViewProps) {
@@ -711,6 +721,30 @@ export function MerchantResultsView({
                       <GitCompare className="size-3" />
                       <span>对比</span>
                     </button>
+                    {onTogglePin && (
+                      <button
+                        type="button"
+                        onClick={() => onTogglePin(item.rawRec, item.matchedProfile, item.id)}
+                        title="加入或移出行程备选篮，用于动态路线、营业时间窗与多人汇合推演"
+                        className={`inline-flex items-center gap-0.5 rounded-[5px] border-none px-1.5 py-0.5 text-[11px] cursor-pointer transition-colors ${
+                          pinnedIds.includes(item.id)
+                            ? 'bg-blue-500/12 text-[#2563EB] font-[540]'
+                            : 'bg-transparent hover:bg-surface-sunk text-text-muted hover:text-text'
+                        }`}
+                      >
+                        {pinnedIds.includes(item.id) ? (
+                          <>
+                            <Check className="size-3" />
+                            <span>已备选</span>
+                          </>
+                        ) : (
+                          <>
+                            <Plus className="size-3" />
+                            <span>备选</span>
+                          </>
+                        )}
+                      </button>
+                    )}
                   </div>
 
                   <button
@@ -832,6 +866,19 @@ export function MerchantResultsView({
                         >
                           对比
                         </button>
+                        {onTogglePin && (
+                          <button
+                            type="button"
+                            onClick={() => onTogglePin(item.rawRec, item.matchedProfile, item.id)}
+                            className={`rounded-[5px] border-none px-1.5 py-0.5 text-[11px] cursor-pointer ${
+                              pinnedIds.includes(item.id)
+                                ? 'bg-blue-500/12 text-[#2563EB] font-[540]'
+                                : 'bg-transparent hover:bg-surface-sunk text-text-muted hover:text-text'
+                            }`}
+                          >
+                            {pinnedIds.includes(item.id) ? '已备选' : '+备选'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onFollowUpShop?.(item.title)}
@@ -905,6 +952,19 @@ export function MerchantResultsView({
                 >
                   对比
                 </button>
+                {onTogglePin && (
+                  <button
+                    type="button"
+                    onClick={() => onTogglePin(item.rawRec, item.matchedProfile, item.id)}
+                    className={`rounded-[5px] border-none px-1.5 py-0.5 text-[11px] cursor-pointer ${
+                      pinnedIds.includes(item.id)
+                        ? 'bg-blue-500/12 text-[#2563EB] font-[540]'
+                        : 'bg-transparent hover:bg-surface-sunk text-text-muted hover:text-text'
+                    }`}
+                  >
+                    {pinnedIds.includes(item.id) ? '已备选' : '+备选'}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => onFollowUpShop?.(item.title)}

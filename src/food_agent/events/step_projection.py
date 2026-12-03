@@ -54,7 +54,14 @@ class LegacySixStepProjection:
                 step["status"] = status
                 if message:
                     step["label"] = message
-                break
+                return
+        self._steps.append(
+            {
+                "id": step_id,
+                "label": message or step_id,
+                "status": status,
+            }
+        )
 
     def advance(self) -> None:
         self._current_step += 1

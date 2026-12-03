@@ -33,10 +33,14 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from food_agent.contracts import (
+    EPHEMERAL_GPS_ORIGIN_REF,
     USER_MEMORY_CAPABILITIES,
     AgentToolExecutionContext,
+    ClientToolResultStatus,
     CommentEvidence,
     ContractPayload,
+    CoordType,
+    ExecutionTarget,
     InsightClaim,
     JsonValue,
     PlatformChannel,
@@ -49,14 +53,25 @@ from food_agent.contracts import (
     ToolCapabilityMetadata,
     XhsNoteLead,
     build_user_memory_tool_descriptors,
+    get_edge_mcp_runtime,
+    get_edge_turn_context,
     get_user_memory_runtime,
+    negotiate_capability,
     note_platform_challenge,
+    resolve_edge_capability_spec,
 )
 from food_agent.contracts import (
     ObservationKind as TelemetryObservationKind,
 )
 from food_agent.contracts import (
     ObservationOutcome as TelemetryObservationOutcome,
+)
+from food_agent.research.spatial_projection import (
+    current_shanghai_clock,
+    extract_spatial_plan,
+    has_spatial_or_itinerary_cues,
+    has_travel_synergy_cues,
+    normalize_pinboard_candidates,
 )
 from food_agent.contracts.adaptive_investigation import (
     ObservationEnvelope as CanonicalObservationEnvelope,
@@ -104,15 +119,25 @@ from food_agent.schemas import (
     XHSFoodResponse,
 )
 from food_agent.schemas.restaurant import MustTryItem
+from food_agent.services.edge_mcp.ephemeral_origin import (
+    convert_origin_for_amap,
+    strip_raw_gps_from_payload,
+)
 from food_agent.services.llm_service import make_fast_json_llm_caller
 from food_agent.services.session_corpus_store import (
     SessionCorpusRecord,
     get_session_corpus_store,
 )
+from food_agent.services.shared_knowledge_store import (
+    SharedKnowledgeStore,
+    compute_xhs_public_pool_key,
+    count_nested_comments,
+    get_shared_knowledge_store,
+)
 from food_agent.services.user_storage import get_user_storage_service
 
 from ..evidence import EvidenceLedger
-from ..mcp import ManagedMcpToolSession
+from ..mcp import ManagedMcpToolSession, unwrap_single_request_input_schema
 from ..session_corpus import (
     SESSION_CORPUS_CAPABILITIES,
     append_execution_to_session_corpus,
@@ -179,6 +204,14 @@ class ManagedMcpToolPort:
         "dianping.detail",
         "dianping.reviews",
     })
+    _GEO_CAPABILITIES = frozenset({
+        "geo.resolve_location",
+        "geo.search_around",
+        "geo.route_plan",
+        "geo.distance_matrix",
+        "geo.weather",
+        "geo.time_check",
+    })
 
     def __init__(
         self,
@@ -193,12 +226,14 @@ class ManagedMcpToolPort:
         session_corpus: SessionCorpusRecord | None = None,
         conversation_context: ConversationContext | None = None,
         resolved_intent: UserIntentConstraint | None = None,
+        shared_store: SharedKnowledgeStore | None = None,
     ) -> None:
         self.session = session
         self._observation_recorder = observation_recorder
         self._progress_sink = progress_sink
         self._session_corpus = session_corpus
         self._conversation_context = conversation_context
+        self._shared_store = shared_store or get_shared_knowledge_store()
         self._capabilities = (
             frozenset(str(item) for item in capabilities)
             if capabilities is not None
@@ -225,6 +260,10 @@ class ManagedMcpToolPort:
         self.semantic_batches_ran: bool = False
         self.corpus_tool_invoked: bool = False
         self.external_xhs_invoked: bool = False
+        self.shared_xhs_pool_reused: bool = False
+        self.shared_xhs_note_hits: int = 0
+        self.geo_direct_hits: int = 0
+        self._reused_shared_pool_keys: set[str] = set()
         self.reused_corpus_profiles: list[dict[str, Any]] = []
 
     @property
@@ -256,6 +295,11 @@ class ManagedMcpToolPort:
     def snapshot_ref(self) -> str | None:
         return self.session.snapshot_ref
 
+    def supports_cloud_capability(self, platform: PlatformChannel | str, cap: str) -> bool:
+        """Public check whether the pinned cloud MCP session supports `(platform, cap)`."""
+        plat = platform if isinstance(platform, PlatformChannel) else PlatformChannel(str(platform))
+        return self._session_supports(plat, cap)
+
     def _session_supports(self, platform: PlatformChannel, cap: str) -> bool:
         if self._capabilities is not None and cap not in self._capabilities:
             found_prefixed = any(
@@ -272,7 +316,7 @@ class ManagedMcpToolPort:
                 continue
             for raw_attr in (getattr(item, "capability", ""), getattr(item, "public_name", "")):
                 val = str(raw_attr or "")
-                for prefix in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip"):
+                for prefix in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip", "geo"):
                     if val.startswith(prefix + "."):
                         val = val[len(prefix) + 1 :]
                         break
@@ -350,11 +394,164 @@ class ManagedMcpToolPort:
             self._semantic_batch_tasks.clear()
             await asyncio.gather(*pending, return_exceptions=True)
 
+    async def _ingest_comments_into_semantic_queue(
+        self,
+        *,
+        note_id: str,
+        note_title_short: str,
+        raw_comm_rows: Any,
+    ) -> None:
+        if not isinstance(raw_comm_rows, (list, tuple)):
+            return
+        stack_c: list[Mapping[str, Any]] = [c for c in raw_comm_rows if isinstance(c, Mapping)]
+        seen_cids: set[str] = set()
+        while stack_c:
+            c_obj = stack_c.pop(0)
+            cid = str(c_obj.get("comment_id") or c_obj.get("id") or "")
+            if cid:
+                if cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+            ct = str(c_obj.get("content") or c_obj.get("text") or c_obj.get("comment") or "").strip()
+            tags_raw = c_obj.get("tags") or c_obj.get("show_tags") or ()
+            is_author = isinstance(tags_raw, (list, tuple)) and "is_author" in tags_raw
+            if not is_author and is_substantive_diner_comment(ct):
+                ev_ref = f"xhs:note:{note_id}:comment:{cid}" if cid else f"xhs:note:{note_id}:{hash(ct)}"
+                if ev_ref not in self._processed_comment_refs:
+                    self._processed_comment_refs.add(ev_ref)
+                    self._pending_comment_batch.append(
+                        {
+                            "note_id": note_id,
+                            "comment_id": cid,
+                            "note_title": note_title_short,
+                            "text": ct,
+                            "evidence_ref": f"xhs:note:{note_id}:comment:{cid}" if cid else f"xhs:note:{note_id}",
+                        }
+                    )
+            for rk in ("replies_detail", "sub_comments", "subComments", "reply_list"):
+                r_sub = c_obj.get(rk)
+                if isinstance(r_sub, (list, tuple)):
+                    for sr in r_sub:
+                        if isinstance(sr, Mapping):
+                            stack_c.append(sr)
+        while len(self._pending_comment_batch) >= 28:
+            batch_slice = self._pending_comment_batch[:36]
+            self._pending_comment_batch = self._pending_comment_batch[36:]
+            self._semantic_batch_tasks.append(
+                asyncio.create_task(self._flush_semantic_comment_batch(batch_slice))
+            )
+
+    async def _try_shared_xhs_pool_hit(
+        self,
+        platform: PlatformChannel,
+        effective_args: Mapping[str, Any],
+    ) -> SourceCall | None:
+        raw_query_str = str(effective_args.get("query") or effective_args.get("keyword") or "").strip()
+        if not raw_query_str or bool(effective_args.get("force_refresh")):
+            return None
+        # On the first lookup of a turn, prefer the user's original query intent so Planner
+        # keyword expansions (e.g. adding "家常菜/聚餐") still hit the city's public pool;
+        # on subsequent rounds (if Critic asks for targeted follow-up), use `raw_query_str`.
+        basis_query = (
+            self.user_query
+            if (self.user_query and not self._reused_shared_pool_keys)
+            else raw_query_str
+        )
+        pool_key, norm_city, _, _ = compute_xhs_public_pool_key(
+            basis_query,
+            target_city=self.target_city,
+            target_district=self.intent.target_district,
+        )
+        # Escape-hatch: if this investigation run already consumed this public pool once
+        # and the Planner/Critic issued a second search, bypass cache to perform live incremental recall!
+        if pool_key in self._reused_shared_pool_keys:
+            return None
+
+        cached_notes = await self._shared_store.get_cached_xhs_search_pool(pool_key)
+        if not cached_notes:
+            return None
+
+        self._reused_shared_pool_keys.add(pool_key)
+        self.shared_xhs_pool_reused = True
+        total_notes = len(cached_notes)
+        total_comms = sum(
+            int(n.get("comment_collected_count") or count_nested_comments(n.get("comments")))
+            for n in cached_notes
+        )
+        self._total_notes_done += total_notes
+        self._total_comments_collected += total_comms
+
+        await _notify(
+            self._progress_sink,
+            "tool_item",
+            step="step2",
+            item_type="corpus_lookup",
+            item_id=f"shared_pool:{pool_key}",
+            title=f"复用 {norm_city or '同城'} 公共原始语料池（{total_notes} 篇笔记 · {total_comms} 条食客评论）",
+            done=False,
+            active=True,
+            message="已命中跨用户共享原始证据池，正在按您的个人偏好独立筛选候选门店…",
+        )
+
+        for idx, row in enumerate(cached_notes, start=1):
+            nid = str(row.get("note_id") or row.get("id") or f"note_{idx}")
+            card_map = row.get("note_card") if isinstance(row.get("note_card"), Mapping) else {}
+            ntitle = str(
+                row.get("title")
+                or row.get("display_title")
+                or card_map.get("display_title")
+                or row.get("desc")
+                or f"小红书探店笔记 #{idx}"
+            ).strip()
+            ntitle_short = ntitle[:34] + ("…" if len(ntitle) > 34 else "")
+            await self._ingest_comments_into_semantic_queue(
+                note_id=nid,
+                note_title_short=ntitle_short,
+                raw_comm_rows=row.get("comments"),
+            )
+        await self.flush_all_semantic_batches()
+
+        await _notify(
+            self._progress_sink,
+            "tool_item",
+            step="step2",
+            item_type="corpus_lookup",
+            item_id=f"shared_pool:{pool_key}",
+            title=f"同城公共语料池直出完成（{total_notes} 篇笔记 · {total_comms} 条评论，零重复爬取）",
+            done=True,
+            active=False,
+            message=f"已从共享原始评论池按当前偏好筛出 {len(self._streamed_candidate_keys)} 家候选店",
+        )
+
+        merged_payload = {
+            "status": "success",
+            "query": raw_query_str,
+            "items": cached_notes,
+            "count": total_notes,
+            "total_count": total_notes,
+            "evidence_mode": "detail_and_comments",
+            "shared_pool_hit": True,
+            "pool_key": pool_key,
+            "provenance": {"source": "xhs_shared_pool", "operation": "notes.search"},
+        }
+        return SourceCall(
+            source=platform.value,
+            operation="notes.search",
+            success=True,
+            data=cast(JsonValue, _json_safe(merged_payload)),
+            metadata={"shared_pool_hit": True, "pool_key": pool_key},
+        )
+
     async def _stream_xhs_notes_search(
         self,
         platform: PlatformChannel,
         effective_args: dict[str, Any],
     ) -> SourceCall:
+        shared_hit = await self._try_shared_xhs_pool_hit(platform, effective_args)
+        if shared_hit is not None:
+            return shared_hit
+
+        self.external_xhs_invoked = True
         want_details = bool(effective_args.get("include_details", True))
         want_comments = bool(effective_args.get("include_comments", True)) and int(
             effective_args.get("max_comments", 20) or 0
@@ -506,6 +703,25 @@ class ManagedMcpToolPort:
             nid = str(base_row.get("note_id") or base_row.get("id") or "")
             if not nid:
                 return rank, base_row, 0
+
+            # L1 atomic note/comment reuse: if any earlier user already crawled this note_id, serve locally!
+            if not bool(effective_args.get("force_refresh")):
+                cached_note = await self._shared_store.get_cached_xhs_note(
+                    nid,
+                    require_details=bool(want_details and can_detail),
+                    require_comments=bool(want_comments and (can_detail or can_comments)),
+                )
+                if cached_note is not None:
+                    self.shared_xhs_note_hits += 1
+                    merged_cached = dict(base_row)
+                    merged_cached.update(cached_note)
+                    merged_cached["search_rank"] = base_row.get("search_rank", rank + 1)
+                    if base_row.get("search_query"):
+                        merged_cached["search_query"] = base_row["search_query"]
+                    c_len_cached, _ = _count_and_extract_comment_texts(merged_cached.get("comments"))
+                    merged_cached["comment_collected_count"] = c_len_cached
+                    return rank, merged_cached, c_len_cached
+
             async with sem:
                 if rank > 0:
                     await asyncio.sleep(0.15)
@@ -656,6 +872,21 @@ class ManagedMcpToolPort:
             raise
 
         ordered_items = [enriched_by_rank.get(i, base_items[i]) for i in range(total_notes)]
+        pool_key_save, norm_city_save, norm_dist_save, topic_scope_save = compute_xhs_public_pool_key(
+            raw_query_str,
+            target_city=self.target_city,
+            target_district=self.intent.target_district,
+        )
+        with suppress(Exception):
+            await self._shared_store.save_xhs_search_pool(
+                pool_key=pool_key_save,
+                city=norm_city_save,
+                district=norm_dist_save,
+                topic_scope=topic_scope_save,
+                raw_query=raw_query_str,
+                notes=ordered_items,
+            )
+            self._reused_shared_pool_keys.add(pool_key_save)
         base_data = search_call.data
         if isinstance(base_data, Mapping):
             merged_payload: dict[str, Any] = dict(base_data)
@@ -698,7 +929,7 @@ class ManagedMcpToolPort:
             await _notify(
                 self._progress_sink,
                 "tool_item",
-                step="step2",
+                step="step_corpus",
                 item_type="corpus_lookup",
                 item_id="user_memory:search",
                 title="检索用户跨会话长期记忆与历史探店档案 (pgvector + MemoryRecords)...",
@@ -715,7 +946,7 @@ class ManagedMcpToolPort:
             await _notify(
                 self._progress_sink,
                 "tool_item",
-                step="step2",
+                step="step_corpus",
                 item_type="corpus_lookup",
                 item_id="user_memory:search",
                 title=f"已调取跨会话长期记忆（命中 {len((um_call.data or {}).get('comments') or ())} 条历史线索）",
@@ -729,13 +960,13 @@ class ManagedMcpToolPort:
             await _notify(
                 self._progress_sink,
                 "workflow_stage",
-                stage="xhs_collecting",
+                stage="corpus_searching",
                 capability=stripped_cap,
             )
             await _notify(
                 self._progress_sink,
                 "tool_item",
-                step="step2",
+                step="step_corpus",
                 item_type="corpus_lookup",
                 item_id=f"corpus:{stripped_cap}",
                 title=(
@@ -745,7 +976,7 @@ class ManagedMcpToolPort:
                 ),
                 done=False,
                 active=True,
-                message="正在本会话已采集评论与门店库中进行语义检索...",
+                message="正在从会话记忆筛选候选门店与空间分布...",
             )
             c_call, c_cands, c_profs = await execute_session_corpus_tool(
                 stripped_cap,
@@ -786,30 +1017,43 @@ class ManagedMcpToolPort:
                                 total_candidates=len(self._streamed_candidate_keys),
                                 message=f"已从会话记忆库筛出 {len(self._streamed_candidate_keys)} 家契合候选门店",
                             )
+            spatial_hint_txt = ""
+            if isinstance(c_call.data, Mapping):
+                sp_sum = c_call.data.get("spatial_summary")
+                if isinstance(sp_sum, Mapping):
+                    cluster_bits = list(sp_sum.get("top_districts") or ())[:2] + list(sp_sum.get("top_areas") or ())[:2]
+                    if cluster_bits:
+                        spatial_hint_txt = f" · 集中于 {'/'.join(cluster_bits)}"
             await _notify(
                 self._progress_sink,
                 "tool_item",
-                step="step2",
+                step="step_corpus",
                 item_type="corpus_lookup",
                 item_id=f"corpus:{stripped_cap}",
-                title=(
-                    f"会话记忆库检索完成 · 筛出 {len(c_cands)} 家匹配门店"
-                    + ("（命中充足）" if len(c_cands) >= 3 else "（命中较少，评估是否补采）")
-                ),
+                title=f"已筛出 {len(c_cands)} 家目标餐饮门店{spatial_hint_txt}",
                 done=True,
                 active=False,
-                message=f"已从 {len(self._session_corpus.comments)} 条历史评论中筛出 {len(c_cands)} 家匹配候选",
+                message=f"已从历史语料筛出 {len(c_cands)} 家匹配门店{spatial_hint_txt}",
             )
             return c_call
 
         platform = self._platform_for(capability, action, arguments)
-        if platform == PlatformChannel.XHS_PC:
-            self.external_xhs_invoked = True
         normalized_cap = capability
-        for p in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip"):
-            if normalized_cap.startswith(p + "."):
-                normalized_cap = normalized_cap[len(p) + 1:]
-                break
+        if platform == PlatformChannel("geo"):
+            if not normalized_cap.startswith("geo.") and normalized_cap in {
+                "resolve_location",
+                "search_around",
+                "route_plan",
+                "distance_matrix",
+                "weather",
+                "time_check",
+            }:
+                normalized_cap = f"geo.{normalized_cap}"
+        else:
+            for p in (platform.value, "xhs_pc", "xhs", "dianping", "dp", "ctrip"):
+                if normalized_cap.startswith(p + "."):
+                    normalized_cap = normalized_cap[len(p) + 1:]
+                    break
         effective_args = dict(arguments)
         if self.target_city:
             if normalized_cap in {"notes.search", "notes"}:
@@ -830,6 +1074,18 @@ class ManagedMcpToolPort:
                         query = stripped_q
                 if query:
                     effective_args["keyword"] = query
+            elif normalized_cap in {
+                "geo.resolve_location",
+                "geo.search_around",
+                "geo.route_plan",
+                "geo.distance_matrix",
+                "geo.weather",
+                "ctrip_hotel_search",
+                "ctrip_hotel_detail",
+                "ctrip_hotel_reviews",
+            }:
+                if not effective_args.get("city"):
+                    effective_args["city"] = self.target_city
         dp_target = ""
         silent_dp_progress = bool(effective_args.pop("_silent_progress", False))
         if platform == PlatformChannel.DIANPING:
@@ -866,6 +1122,41 @@ class ManagedMcpToolPort:
                     active=True,
                     message=f"正在{op_verb}：{dp_target}",
                 )
+        elif platform == PlatformChannel("ctrip"):
+            await _notify(
+                self._progress_sink,
+                "workflow_stage",
+                stage="ctrip_searching",
+                capability=normalized_cap,
+            )
+            if self._progress_sink is not None:
+                ctrip_active_lbl = (
+                    f"检索携程酒店候选：{effective_args.get('city') or self.target_city or ''} {effective_args.get('area') or effective_args.get('keyword') or ''}".strip()
+                    if normalized_cap == "ctrip_hotel_search"
+                    else f"拉取酒店真实住客评价：ID {effective_args.get('hotel_id', '')}"
+                    if normalized_cap == "ctrip_hotel_reviews"
+                    else f"拉取酒店房型与设施详情：ID {effective_args.get('hotel_id', '')}"
+                    if normalized_cap == "ctrip_hotel_detail"
+                    else f"查询携程出行班次：{normalized_cap}"
+                )
+                await _notify(
+                    self._progress_sink,
+                    "tool_item",
+                    step="step_ctrip",
+                    item_type="ctrip_lookup",
+                    item_id=f"ctrip:{normalized_cap}:{hash(str(effective_args)) % 100000}",
+                    title=ctrip_active_lbl,
+                    done=False,
+                    active=True,
+                    message=ctrip_active_lbl,
+                )
+        elif platform == PlatformChannel("geo"):
+            await _notify(
+                self._progress_sink,
+                "workflow_stage",
+                stage="geo_routing",
+                capability=normalized_cap,
+            )
         else:
             await _notify(
                 self._progress_sink,
@@ -875,14 +1166,256 @@ class ManagedMcpToolPort:
             )
         started = monotonic()
         try:
-            if (
+            edge_result = await self._try_dispatch_via_edge(
+                platform, normalized_cap, effective_args, action
+            )
+            if edge_result is not None:
+                result = edge_result
+            elif (
                 self._progress_sink is not None
                 and platform == PlatformChannel.XHS_PC
                 and normalized_cap == "notes.search"
             ):
                 result = await self._stream_xhs_notes_search(platform, effective_args)
             else:
-                result = await self.session.call(platform, normalized_cap, effective_args)
+                geo_cache_hit = False
+                xhs_cache_hit = False
+                if platform == PlatformChannel("geo") and normalized_cap != "geo.time_check":
+                    geo_outbound_args, gps_err_call, used_ephemeral_gps = (
+                        await self._resolve_ephemeral_gps_for_geo(normalized_cap, effective_args)
+                    )
+                    if gps_err_call is not None:
+                        result = gps_err_call
+                    elif used_ephemeral_gps:
+                        raw_geo_res = await self.session.call(
+                            platform, normalized_cap, geo_outbound_args
+                        )
+                        # Strip raw user origin coordinates from route/around observation before returning!
+                        clean_data = (
+                            strip_raw_gps_from_payload(raw_geo_res.data, replace_with_ref=False)
+                            if raw_geo_res.data is not None
+                            else None
+                        )
+                        if isinstance(clean_data, dict) and "origin" in clean_data and isinstance(clean_data["origin"], dict):
+                            clean_data["origin"] = {
+                                "name": str(clean_data["origin"].get("name") or "当前位置"),
+                                "originRef": EPHEMERAL_GPS_ORIGIN_REF,
+                            }
+                        clean_raw = (
+                            strip_raw_gps_from_payload(raw_geo_res.raw_payload, replace_with_ref=False)
+                            if raw_geo_res.raw_payload is not None
+                            else None
+                        )
+                        result = raw_geo_res.model_copy(
+                            update={
+                                "data": cast(JsonValue, _json_safe(clean_data)),
+                                "raw_payload": cast(JsonValue, _json_safe(clean_raw)),
+                                "metadata": {
+                                    **dict(raw_geo_res.metadata),
+                                    "ephemeral_origin_used": True,
+                                    "shared_cache_bypassed": True,
+                                },
+                            }
+                        )
+                    else:
+                        cached_geo = await self._shared_store.get_cached_geo_operation(
+                            normalized_cap,
+                            effective_args,
+                            city=self.target_city or "",
+                        )
+                        if cached_geo is not None:
+                            geo_cache_hit = True
+                            self.geo_direct_hits += 1
+                            result = SourceCall(
+                                source=platform.value,
+                                operation=normalized_cap,
+                                success=True,
+                                data=cast(JsonValue, _json_safe(cached_geo)),
+                                metadata={"cache_hit": True},
+                            )
+                        else:
+                            result = await self.session.call(platform, normalized_cap, effective_args)
+                            if (
+                                result.success
+                                and isinstance(result.data, Mapping)
+                                and result.data.get("status") == "ok"
+                            ):
+                                with suppress(Exception):
+                                    await self._shared_store.save_geo_operation(
+                                        normalized_cap,
+                                        effective_args,
+                                        result.data,
+                                        city=self.target_city or "",
+                                    )
+                elif platform == PlatformChannel.XHS_PC and normalized_cap == "notes.search":
+                    shared_hit = await self._try_shared_xhs_pool_hit(platform, effective_args)
+                    if shared_hit is not None:
+                        xhs_cache_hit = True
+                        result = shared_hit
+                    else:
+                        self.external_xhs_invoked = True
+                        result = await self.session.call(platform, normalized_cap, effective_args)
+                        if result.success:
+                            raw_q = str(effective_args.get("query") or effective_args.get("keyword") or "").strip()
+                            s_items = [
+                                dict(r)
+                                for r in food_provider_items(result.data, operation="notes.search")
+                                if isinstance(r, Mapping)
+                            ]
+                            if raw_q and s_items:
+                                pk_s, nc_s, nd_s, ts_s = compute_xhs_public_pool_key(
+                                    raw_q,
+                                    target_city=self.target_city,
+                                    target_district=self.intent.target_district,
+                                )
+                                with suppress(Exception):
+                                    await self._shared_store.save_xhs_search_pool(
+                                        pool_key=pk_s,
+                                        city=nc_s,
+                                        district=nd_s,
+                                        topic_scope=ts_s,
+                                        raw_query=raw_q,
+                                        notes=s_items,
+                                    )
+                                    self._reused_shared_pool_keys.add(pk_s)
+                elif platform == PlatformChannel.XHS_PC and normalized_cap in {"notes.detail", "comments.search"}:
+                    nid_arg = str(effective_args.get("note_id") or effective_args.get("id") or "").strip()
+                    cached_n = (
+                        await self._shared_store.get_cached_xhs_note(
+                            nid_arg,
+                            require_details=(normalized_cap == "notes.detail"),
+                            require_comments=(
+                                normalized_cap == "comments.search"
+                                or bool(effective_args.get("include_comments"))
+                            ),
+                        )
+                        if nid_arg and not bool(effective_args.get("force_refresh"))
+                        else None
+                    )
+                    if cached_n is not None:
+                        xhs_cache_hit = True
+                        self.shared_xhs_note_hits += 1
+                        items_out = (
+                            cached_n.get("comments", [])
+                            if normalized_cap == "comments.search"
+                            else [cached_n]
+                        )
+                        result = SourceCall(
+                            source=platform.value,
+                            operation=normalized_cap,
+                            success=True,
+                            data=cast(
+                                JsonValue,
+                                _json_safe({"status": "success", "items": items_out, "shared_cache_hit": True}),
+                            ),
+                            metadata={"shared_cache_hit": True},
+                        )
+                    else:
+                        self.external_xhs_invoked = True
+                        result = await self.session.call(platform, normalized_cap, effective_args)
+                        if result.success and nid_arg:
+                            with suppress(Exception):
+                                if normalized_cap == "notes.detail":
+                                    d_items = [
+                                        dict(r)
+                                        for r in food_provider_items(result.data, operation="notes.detail")
+                                        if isinstance(r, Mapping)
+                                    ]
+                                    if d_items:
+                                        await self._shared_store.save_xhs_notes_batch(
+                                            d_items,
+                                            city=self.target_city or "",
+                                        )
+                                else:
+                                    c_items = [
+                                        dict(c)
+                                        for c in food_provider_items(result.data, operation="comments.search")
+                                        if isinstance(c, Mapping)
+                                    ]
+                                    if c_items:
+                                        await self._shared_store.save_xhs_notes_batch(
+                                            [{"note_id": nid_arg, "comments": c_items}],
+                                            city=self.target_city or "",
+                                        )
+                else:
+                    if platform == PlatformChannel.XHS_PC and not xhs_cache_hit:
+                        self.external_xhs_invoked = True
+                    result = await self.session.call(platform, normalized_cap, effective_args)
+                if (
+                    self._progress_sink is not None
+                    and platform in (PlatformChannel("geo"), PlatformChannel("ctrip"))
+                    and result.success
+                ):
+                    r_data = result.data if isinstance(result.data, Mapping) else {}
+                    hit_suffix = "（本地库直出）" if geo_cache_hit else ""
+                    target_step = "step_ctrip" if platform == PlatformChannel("ctrip") else "step_geo"
+                    if normalized_cap == "geo.route_plan":
+                        geo_title = f"路网规划：{r_data.get('summary') or effective_args.get('destination', '')}{hit_suffix}"
+                    elif normalized_cap == "geo.distance_matrix":
+                        geo_title = f"多点通勤测算：已完成 {r_data.get('count', 0)} 组酒店↔餐饮路网距离耗时比选{hit_suffix}"
+                    elif normalized_cap == "geo.time_check":
+                        geo_title = f"时间窗推演：预计节点 {r_data.get('final_clock_hm') or ''}"
+                    elif normalized_cap == "geo.resolve_location":
+                        geo_title = f"空间定位：{effective_args.get('keyword', '')}{hit_suffix}"
+                    elif normalized_cap == "geo.search_around":
+                        geo_title = f"周边检索：{effective_args.get('location', '')} 附近 ({r_data.get('count', 0)} 处){hit_suffix}"
+                    elif normalized_cap == "geo.weather":
+                        live_w = r_data.get("live") if isinstance(r_data.get("live"), Mapping) else {}
+                        geo_title = f"天气感知：{r_data.get('city', '')} {live_w.get('weather', '')} {live_w.get('temperature_c', '')}°C{hit_suffix}"
+                    elif normalized_cap == "ctrip_hotel_search":
+                        h_items = r_data.get("items") if isinstance(r_data.get("items"), list) else []
+                        top_names = "、".join(str(h.get("name") or "")[:14] for h in h_items[:2] if isinstance(h, Mapping))
+                        geo_title = f"已召回 {len(h_items)} 家携程候选酒店" + (f"（含 {top_names} 等）" if top_names else "")
+                    elif normalized_cap == "ctrip_hotel_reviews":
+                        geo_title = (
+                            f"已核验住客评价：{r_data.get('hotel_name') or effective_args.get('hotel_id', '')} "
+                            f"({r_data.get('count', 0)} 条真实点评)"
+                        )
+                    elif normalized_cap == "ctrip_hotel_detail":
+                        d_item = r_data.get("item") if isinstance(r_data.get("item"), Mapping) else {}
+                        geo_title = f"已获取酒店详情：{d_item.get('name') or effective_args.get('hotel_id', '')}"
+                    else:
+                        geo_title = f"携程出行服务：{normalized_cap}（{r_data.get('count', 0)} 条）"
+                    await _notify(
+                        self._progress_sink,
+                        "tool_item",
+                        step=target_step,
+                        item_type="ctrip_lookup" if platform == PlatformChannel("ctrip") else "spatial_lookup",
+                        item_id=(
+                            f"ctrip:{normalized_cap}:{hash(str(effective_args)) % 100000}"
+                            if platform == PlatformChannel("ctrip")
+                            else f"spatial:{normalized_cap}:{hash(str(effective_args)) % 100000}"
+                        ),
+                        title=geo_title,
+                        done=True,
+                        active=False,
+                        message=geo_title,
+                    )
+                if platform == PlatformChannel.DIANPING and result.success:
+                    with suppress(Exception):
+                        dp_harvest_rows = food_provider_items(result.data, operation=normalized_cap)
+                        for dp_row in dp_harvest_rows[:3]:
+                            if isinstance(dp_row, Mapping) and dp_row.get("longitude") and dp_row.get("latitude"):
+                                await self._shared_store.harvest_place_object(
+                                    {
+                                        "poi_id": dp_row.get("shop_id") or dp_row.get("id"),
+                                        "name": dp_row.get("name") or dp_row.get("shop_name") or dp_target,
+                                        "address": dp_row.get("address") or dp_row.get("region") or "",
+                                        "city": dp_row.get("city") or self.target_city or "",
+                                        "district": dp_row.get("district") or dp_row.get("region") or "",
+                                        "business_area": dp_row.get("business_area") or "",
+                                        "category": dp_row.get("category") or "餐饮服务",
+                                        "longitude": dp_row.get("longitude"),
+                                        "latitude": dp_row.get("latitude"),
+                                        "location": f"{dp_row.get('longitude')},{dp_row.get('latitude')}",
+                                        "coordinate_system": dp_row.get("coordinate_system") or "GCJ-02",
+                                        "business_hours": dp_row.get("opening_hours") or dp_row.get("business_hours"),
+                                        "rating": dp_row.get("rating") or dp_row.get("score"),
+                                        "source": "dianping_verified",
+                                    },
+                                    fallback_query=dp_target,
+                                    city=self.target_city or "",
+                                )
                 if (
                     self._progress_sink is not None
                     and platform == PlatformChannel.DIANPING
@@ -1027,6 +1560,238 @@ class ManagedMcpToolPort:
         )
         return result
 
+    @staticmethod
+    def _contains_ephemeral_ref_or_user_pos(args: Mapping[str, Any]) -> bool:
+        def _scan(val: Any) -> bool:
+            if isinstance(val, str):
+                cleaned = val.strip()
+                return cleaned == EPHEMERAL_GPS_ORIGIN_REF or cleaned in {
+                    "我的位置",
+                    "当前位置",
+                    "用户当前位置",
+                    "my_location",
+                    "current_location",
+                }
+            if isinstance(val, Mapping):
+                return any(_scan(v) for v in val.values())
+            if isinstance(val, (list, tuple)):
+                return any(_scan(v) for v in val)
+            return False
+
+        return _scan(args)
+
+    @staticmethod
+    def _replace_ephemeral_origin_in_args(args: Mapping[str, Any], gcj_coord_str: str) -> dict[str, Any]:
+        def _sub(val: Any) -> Any:
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if cleaned == EPHEMERAL_GPS_ORIGIN_REF or cleaned in {
+                    "我的位置",
+                    "当前位置",
+                    "用户当前位置",
+                    "my_location",
+                    "current_location",
+                }:
+                    return gcj_coord_str
+                return val
+            if isinstance(val, Mapping):
+                return {str(k): _sub(v) for k, v in val.items()}
+            if isinstance(val, list):
+                return [_sub(v) for v in val]
+            if isinstance(val, tuple):
+                return [_sub(v) for v in val]
+            return val
+
+        return {str(k): _sub(v) for k, v in args.items()}
+
+    async def _resolve_ephemeral_gps_for_geo(
+        self,
+        normalized_cap: str,
+        effective_args: Mapping[str, Any],
+    ) -> tuple[dict[str, Any], SourceCall | None, bool]:
+        """Resolve `$ephemeral:request_gps_origin` via RAM handoff + single WGS84->GCJ02 conversion (P0 #3)."""
+        if not self._contains_ephemeral_ref_or_user_pos(effective_args):
+            return dict(effective_args), None, False
+
+        edge_ctx = get_edge_turn_context()
+        edge_runtime = get_edge_mcp_runtime()
+        if edge_ctx is not None and edge_ctx.ephemeral_origin_unavailable_reason:
+            return (
+                dict(effective_args),
+                SourceCall(
+                    source="geo",
+                    operation=normalized_cap,
+                    success=False,
+                    error_code=edge_ctx.ephemeral_origin_unavailable_reason,
+                    error_message="当前无法获取用户临时定位授权，请重新开启定位或手动输入出发地地标",
+                    metadata={"result_status": "unavailable"},
+                ),
+                True,
+            )
+
+        if edge_ctx is None or edge_ctx.ephemeral_origin_meta is None or edge_runtime is None:
+            return (
+                dict(effective_args),
+                SourceCall(
+                    source="geo",
+                    operation=normalized_cap,
+                    success=False,
+                    error_code="EPHEMERAL_ORIGIN_UNAVAILABLE",
+                    error_message="本次请求未提供有效临时定位，请开启定位权限或输入明确地标",
+                    metadata={"result_status": "unavailable"},
+                ),
+                True,
+            )
+
+        origin = await edge_runtime.fetch_ephemeral_origin(
+            task_id=edge_ctx.task_id,
+            turn_id=edge_ctx.turn_id,
+            holder_url=edge_ctx.ephemeral_origin_meta.holderUrl,
+        )
+        if origin is None:
+            return (
+                dict(effective_args),
+                SourceCall(
+                    source="geo",
+                    operation=normalized_cap,
+                    success=False,
+                    error_code="EPHEMERAL_ORIGIN_EXPIRED",
+                    error_message="临时定位缓存已过期或服务重启后释放，请重新授权定位或提供出发地名称",
+                    metadata={"result_status": "unavailable"},
+                ),
+                True,
+            )
+
+        coord_type_raw = str(origin.get("coordType") or edge_ctx.ephemeral_origin_meta.coordType.value)
+        converted = convert_origin_for_amap(
+            float(origin["lat"]),
+            float(origin["lng"]),
+            CoordType(coord_type_raw),
+        )
+        gcj_str = f"{converted.lng},{converted.lat}"
+        outbound_args = self._replace_ephemeral_origin_in_args(effective_args, gcj_str)
+        return outbound_args, None, True
+
+    async def _try_dispatch_via_edge(
+        self,
+        platform: PlatformChannel,
+        normalized_cap: str,
+        effective_args: Mapping[str, Any],
+        action: Any | None,
+    ) -> SourceCall | None:
+        """Negotiate edge vs cloud execution and, when client_edge wins, dispatch & await terminal result."""
+        edge_ctx = get_edge_turn_context()
+        edge_runtime = get_edge_mcp_runtime()
+        if edge_ctx is None or edge_runtime is None:
+            return None
+
+        spec = resolve_edge_capability_spec(
+            platform=platform.value,
+            planner_capability=normalized_cap,
+        )
+        if spec is None:
+            return None
+
+        cloud_available = self._session_supports(platform, normalized_cap)
+        negotiated = negotiate_capability(
+            spec.edge_capability_id,
+            server_supported_versions=spec.supported_versions,
+            client_capabilities=edge_ctx.client_capabilities,
+            cloud_available=cloud_available,
+            fallback_allowed=spec.fallback_allowed,
+            prefer_cloud=spec.prefer_cloud,
+        )
+        if negotiated.execution_target is None:
+            return SourceCall(
+                source=platform.value,
+                operation=normalized_cap,
+                success=False,
+                error_code=negotiated.unavailable_reason or "EXECUTOR_UNAVAILABLE",
+                error_message=f"端侧与云端均无兼容执行器处理 {spec.edge_capability_id}",
+                metadata={
+                    "result_status": ClientToolResultStatus.UNAVAILABLE.value,
+                    "negotiation_reason": negotiated.unavailable_reason,
+                },
+            )
+        if negotiated.execution_target != ExecutionTarget.CLIENT_EDGE:
+            return None
+        if not edge_ctx.executor_device_id:
+            return SourceCall(
+                source=platform.value,
+                operation=normalized_cap,
+                success=False,
+                error_code="EXECUTOR_DEVICE_UNBOUND",
+                error_message="会话未绑定已鉴权的端侧执行设备",
+                metadata={"result_status": ClientToolResultStatus.UNAVAILABLE.value},
+            )
+
+        action_id = str(getattr(action, "action_id", "") or "")
+        call_id = edge_ctx.frozen_step_call_ids.get(action_id) if action_id else None
+        if not call_id:
+            step_id = f"{edge_ctx.task_id}:{edge_ctx.turn_id}:direct:{normalized_cap}:{uuid4().hex[:10]}"
+            call_id = await edge_runtime.create_single_call_with_outbox(
+                task_id=edge_ctx.task_id,
+                turn_id=edge_ctx.turn_id,
+                round_index=0,
+                step_id=step_id,
+                session_id=edge_ctx.session_id,
+                target_device_id=edge_ctx.executor_device_id,
+                capability_id=spec.edge_capability_id,
+                schema_version=negotiated.schema_version or "1.0",
+                args=dict(effective_args),
+                fallback_allowed=spec.fallback_allowed,
+                exec_window_seconds=spec.exec_window_seconds,
+            )
+
+        terminal = await edge_runtime.wait_for_call_terminal(call_id)
+        if terminal is None:
+            return SourceCall(
+                source=platform.value,
+                operation=normalized_cap,
+                success=False,
+                error_code="CLIENT_CALL_MISSING",
+                error_message="端侧调用记录不存在",
+                metadata={"call_id": call_id, "result_status": ClientToolResultStatus.ERROR.value},
+            )
+
+        res_status = str(terminal.get("result_status") or ClientToolResultStatus.ERROR.value)
+        winner = str(terminal.get("winner_source") or "client_edge")
+        err_code = str(terminal.get("error_code") or "") or None
+        raw_result = terminal.get("result_json") if isinstance(terminal.get("result_json"), Mapping) else {}
+        base_meta = {
+            "call_id": call_id,
+            "execution_target": winner,
+            "result_status": res_status,
+            "authoritative_state": str(terminal.get("state") or ""),
+        }
+        if res_status == ClientToolResultStatus.OK_WITH_DATA.value:
+            return SourceCall(
+                source=platform.value,
+                operation=normalized_cap,
+                success=True,
+                data=cast(JsonValue, _json_safe(dict(raw_result))),
+                metadata=base_meta,
+                raw_payload=cast(JsonValue, _json_safe({"terminal": terminal})),
+            )
+        if res_status == ClientToolResultStatus.OK_EMPTY.value:
+            return SourceCall(
+                source=platform.value,
+                operation=normalized_cap,
+                success=True,
+                data=cast(JsonValue, _json_safe({"items": [], "explicit_empty": True, **dict(raw_result)})),
+                metadata=base_meta,
+                raw_payload=cast(JsonValue, _json_safe({"terminal": terminal})),
+            )
+        return SourceCall(
+            source=platform.value,
+            operation=normalized_cap,
+            success=False,
+            error_code=err_code or res_status.upper(),
+            error_message=str(raw_result.get("message") or err_code or f"端侧执行未返回数据 ({res_status})"),
+            metadata=base_meta,
+            raw_payload=cast(JsonValue, _json_safe({"terminal": terminal})),
+        )
+
     def _record_tool_call(
         self,
         capability: str,
@@ -1072,6 +1837,8 @@ class ManagedMcpToolPort:
                 return PlatformChannel.DIANPING
             if normalized in {"ctrip", "xiecheng"}:
                 return PlatformChannel("ctrip")
+            if normalized in {"geo", "amap", "gaode", "gd_mcp"}:
+                return PlatformChannel("geo")
             raise ValueError(f"unsupported Food tool source: {explicit}")
         if (
             capability in cls._XHS_CAPABILITIES
@@ -1096,7 +1863,81 @@ class ManagedMcpToolPort:
             or capability.startswith("flight.")
         ):
             return PlatformChannel("ctrip")
+        if (
+            capability in cls._GEO_CAPABILITIES
+            or capability.startswith("geo.")
+            or capability in {
+                "resolve_location",
+                "search_around",
+                "route_plan",
+                "distance_matrix",
+                "weather",
+                "time_check",
+            }
+        ):
+            return PlatformChannel("geo")
         raise ValueError(f"cannot infer platform for capability: {capability}")
+
+
+def _normalize_emitted_capability(raw_cap: str, known_caps: set[str]) -> str:
+    cap = str(raw_cap or "").strip()
+    if not cap or cap in known_caps:
+        return cap
+    if "__" in cap:
+        suffix = cap.split("__", 1)[1]
+        if suffix in known_caps:
+            return suffix
+        dotted = suffix.replace("_", ".", 1)
+        if dotted in known_caps:
+            return dotted
+    return cap
+
+
+def _sanitize_emitted_actions(
+    actions: Sequence[Any],
+    *,
+    known_caps: set[str],
+    zero_mcp_token_estimates: bool = True,
+) -> tuple[Any, ...]:
+    if not actions:
+        return ()
+    cleaned: list[Any] = []
+    for act in actions:
+        if not hasattr(act, "model_copy"):
+            cleaned.append(act)
+            continue
+        updates: dict[str, Any] = {}
+        raw_cap = str(getattr(act, "capability", "") or "")
+        norm_cap = _normalize_emitted_capability(raw_cap, known_caps)
+        if norm_cap != raw_cap:
+            updates["capability"] = norm_cap
+        if zero_mcp_token_estimates:
+            act_budget = getattr(act, "budget", None)
+            est_tok = int(getattr(act_budget, "estimated_tokens", 0) or 0) if act_budget is not None else 0
+            if est_tok > 200 and hasattr(act_budget, "model_copy"):
+                updates["budget"] = act_budget.model_copy(update={"estimated_tokens": 0})
+            if getattr(act, "token_estimate", 0):
+                updates["token_estimate"] = 0
+        cleaned.append(act.model_copy(update=updates) if updates else act)
+    return tuple(cleaned)
+
+
+def _known_capability_set(tool_caps: Any) -> set[str]:
+    out: set[str] = set()
+    if isinstance(tool_caps, Iterable) and not isinstance(tool_caps, (str, bytes, Mapping)):
+        for item in tool_caps:
+            c_val = getattr(item, "capability", None) or (item.get("capability") if isinstance(item, Mapping) else item)
+            if c_val:
+                out.add(str(c_val))
+    return out
+
+
+def _should_zero_mcp_token_estimates(state: Any) -> bool:
+    budget_obj = getattr(state, "budget", None)
+    max_tok = getattr(budget_obj, "max_tokens", None) if budget_obj is not None else None
+    if isinstance(max_tok, int) and max_tok < 50_000:
+        return False
+    return True
 
 
 class _FoodAwarePlanner:
@@ -1141,15 +1982,29 @@ class _FoodAwarePlanner:
             include_comments=not has_claims and not bool(_state_observations(state)),
         )
         call_kwargs = dict(kwargs)
-        if has_claims:
-            if state is not None:
-                call_kwargs["state"] = _compact_state_for_food_model(state)
-            if call_kwargs.get("observations"):
-                call_kwargs["observations"] = _compact_observations_for_food_model(
-                    call_kwargs["observations"]
-                )
+        if state is not None:
+            call_kwargs["state"] = _compact_state_for_food_model(state)
+        if call_kwargs.get("observations"):
+            call_kwargs["observations"] = _compact_observations_for_food_model(
+                call_kwargs["observations"]
+            )
         value = _invoke_named(method, enriched_goal, call_kwargs)
-        return await value if inspect.isawaitable(value) else value
+        decision = await value if inspect.isawaitable(value) else value
+        if hasattr(decision, "model_copy"):
+            known_caps = _known_capability_set(kwargs.get("tool_capabilities"))
+            zero_est = _should_zero_mcp_token_estimates(state)
+            upd_plan: dict[str, Any] = {}
+            if getattr(decision, "actions", ()):
+                upd_plan["actions"] = _sanitize_emitted_actions(
+                    decision.actions, known_caps=known_caps, zero_mcp_token_estimates=zero_est
+                )
+            if getattr(decision, "append_actions", ()):
+                upd_plan["append_actions"] = _sanitize_emitted_actions(
+                    decision.append_actions, known_caps=known_caps, zero_mcp_token_estimates=zero_est
+                )
+            if upd_plan:
+                decision = decision.model_copy(update=upd_plan)
+        return decision
 
 
 class _FoodAwareCritic:
@@ -1182,15 +2037,82 @@ class _FoodAwareCritic:
             include_comments=not has_claims,
         )
         call_kwargs = dict(kwargs)
-        if has_claims:
-            if state is not None:
-                call_kwargs["state"] = _compact_state_for_food_model(state)
-            if call_kwargs.get("observations"):
-                call_kwargs["observations"] = _compact_observations_for_food_model(
-                    call_kwargs["observations"]
-                )
+        if state is not None:
+            call_kwargs["state"] = _compact_state_for_food_model(state)
+        if call_kwargs.get("observations"):
+            call_kwargs["observations"] = _compact_observations_for_food_model(
+                call_kwargs["observations"]
+            )
         value = _invoke_named(method, enriched_goal, call_kwargs)
         decision = await value if inspect.isawaitable(value) else value
+
+        known_caps = _known_capability_set(kwargs.get("tool_capabilities"))
+        zero_est = _should_zero_mcp_token_estimates(state)
+        if hasattr(decision, "model_copy"):
+            upd_crit: dict[str, Any] = {}
+            if getattr(decision, "actions", ()):
+                upd_crit["actions"] = _sanitize_emitted_actions(
+                    decision.actions, known_caps=known_caps, zero_mcp_token_estimates=zero_est
+                )
+            if getattr(decision, "additional_actions", ()):
+                upd_crit["additional_actions"] = _sanitize_emitted_actions(
+                    decision.additional_actions, known_caps=known_caps, zero_mcp_token_estimates=zero_est
+                )
+            if upd_crit:
+                decision = decision.model_copy(update=upd_crit)
+
+        # Capability-Goal Coverage Guard: prevent premature stop=True on Round 0/1 when user explicitly
+        # requested cross-domain hotel/reviews/commute capabilities that have not yet been observed.
+        round_idx = int(kwargs.get("round_index", len(getattr(state, "rounds", ()) or ())) or 0)
+        if hasattr(decision, "stop") and decision.stop and hasattr(decision, "model_copy") and round_idx < 3:
+            user_req_txt = str(
+                (goal.get("user_request") or goal.get("objective") or "")
+                if isinstance(goal, Mapping)
+                else goal or ""
+            )
+            all_obs = (*_state_observations(state), *(kwargs.get("observations") or ()))
+            observed_caps = {
+                str(getattr(o, "capability", "") or getattr(o, "operation", "") or "")
+                for o in all_obs
+                if getattr(o, "success", True)
+                and str(getattr(o, "outcome", "success")).casefold() not in {"rejected", "failed"}
+            }
+            asks_hotel = bool(re.search(r"(?:酒店|住宿|宾馆|民宿|入住|大床|双床|华住|如家|汉庭|全季|亚朵)", user_req_txt))
+            asks_commute = bool(re.search(r"(?:通勤|路线|路径|多远|多久|距离|方便|怎么走|怎么去|汇合)", user_req_txt))
+            has_hotel_obs = any(c.startswith("ctrip_hotel_") for c in observed_caps)
+            has_geo_commute_obs = any(
+                c in {"geo.distance_matrix", "geo.route_plan", "distance_matrix", "route_plan"}
+                for c in observed_caps
+            )
+            if asks_hotel and "ctrip_hotel_search" in known_caps and not has_hotel_obs:
+                decision = decision.model_copy(
+                    update={
+                        "stop": False,
+                        "replan_required": True,
+                        "reason": (
+                            "已获取目标餐饮门店及街区分布，但尚未调用 ctrip_hotel_search / ctrip_hotel_reviews "
+                            "获取符合预算、年份与品牌的候选酒店及真实住客评价，需推进下一轮调用携程与高德工具。"
+                        ),
+                    }
+                )
+            elif (
+                asks_hotel
+                and asks_commute
+                and has_hotel_obs
+                and ("geo.distance_matrix" in known_caps or "geo.route_plan" in known_caps)
+                and not has_geo_commute_obs
+            ):
+                decision = decision.model_copy(
+                    update={
+                        "stop": False,
+                        "replan_required": True,
+                        "reason": (
+                            "已获取候选酒店与目标餐厅位置，尚未调用 geo.distance_matrix / geo.route_plan "
+                            "实测候选酒店到各美食点的真实通勤距离与耗时（以及核验重点酒店真实住客评价），需推进下一轮完成测算。"
+                        ),
+                    }
+                )
+
         if hasattr(decision, "stop") and not decision.stop and not getattr(decision, "replan_required", False) and not getattr(decision, "appended_actions", ()):
             if hasattr(decision, "model_copy"):
                 decision = decision.model_copy(update={"replan_required": True})
@@ -1288,19 +2210,24 @@ class AdaptiveFoodResearchWorkflow:
         context.turn_count += 1
         base_platforms: list[PlatformChannel] = [PlatformChannel.XHS_PC, PlatformChannel.DIANPING]
         base_accounts: dict[str, str] = {"xhs_pc": "default", "dianping": "default"}
-        wants_travel_synergy = any(
-            kw in user_input
-            for kw in ("高铁", "动车", "火车", "车次", "机票", "航班", "酒店", "住宿", "民宿", "客车", "汽车票", "怎么去")
-        )
-        if wants_travel_synergy:
-            base_platforms.append(PlatformChannel("ctrip"))
-            base_accounts["ctrip"] = "default"
+        # Expose all cross-domain MCP tool families (`geo`, `ctrip`) whenever registered in the catalog
+        # so the Agent can reason out arbitrary multi-domain paths without rigid regex gates.
+        extra_platforms: list[PlatformChannel] = [PlatformChannel("geo"), PlatformChannel("ctrip")]
+        for ep in extra_platforms:
+            if ep not in base_platforms:
+                base_platforms.append(ep)
+                base_accounts[ep.value] = "default"
+        fallback_authority = tool_context
         if tool_context is not None:
-            if wants_travel_synergy and PlatformChannel("ctrip") not in tool_context.platforms:
+            missing_extra = [ep for ep in extra_platforms if ep not in tool_context.platforms]
+            if missing_extra:
+                merged_acc = dict(tool_context.account_refs)
+                for ep in missing_extra:
+                    merged_acc.setdefault(ep.value, "default")
                 authority = AgentToolExecutionContext(
                     tenant_ref=tool_context.tenant_ref,
-                    platforms=(*tool_context.platforms, PlatformChannel("ctrip")),
-                    account_refs={**dict(tool_context.account_refs), "ctrip": "default"},
+                    platforms=(*tool_context.platforms, *missing_extra),
+                    account_refs=merged_acc,
                     expected_session_versions=tool_context.expected_session_versions,
                 )
             else:
@@ -1310,6 +2237,11 @@ class AdaptiveFoodResearchWorkflow:
                 tenant_ref="default",
                 platforms=tuple(base_platforms),
                 account_refs=base_accounts,
+            )
+            fallback_authority = AgentToolExecutionContext(
+                tenant_ref="default",
+                platforms=(PlatformChannel.XHS_PC, PlatformChannel.DIANPING),
+                account_refs={"xhs_pc": "default", "dianping": "default"},
             )
         run_id = f"food-adaptive:{uuid4().hex}"
         recorder = recorder_for(self._observation_port, run_id)
@@ -1327,13 +2259,9 @@ class AdaptiveFoodResearchWorkflow:
             try:
                 await session.open(authority)
             except Exception:
-                # Fallback if dynamic ctrip platform was not registered in an offline test catalog
-                if wants_travel_synergy and tool_context is None:
-                    authority = AgentToolExecutionContext(
-                        tenant_ref="default",
-                        platforms=(PlatformChannel.XHS_PC, PlatformChannel.DIANPING),
-                        account_refs={"xhs_pc": "default", "dianping": "default"},
-                    )
+                # Fallback if dynamic geo/ctrip platforms were not registered in an offline test catalog
+                if extra_platforms and fallback_authority is not None and fallback_authority != authority:
+                    authority = fallback_authority
                     await session.open(authority)
                 else:
                     raise
@@ -1596,7 +2524,9 @@ class AdaptiveFoodResearchWorkflow:
                 controversies=state.controversies,
             )
             await port.flush_all_semantic_batches()
-            if active_llm_caller is not None and adaptation.comments and (not port.corpus_tool_invoked or port.external_xhs_invoked):
+            if active_llm_caller is not None and adaptation.comments and (
+                not port.corpus_tool_invoked or port.external_xhs_invoked or port.shared_xhs_pool_reused
+            ):
                 fallback_comm_rows: list[dict[str, Any]] = []
                 for c in adaptation.comments:
                     if not isinstance(c, Mapping):
@@ -1686,7 +2616,22 @@ class AdaptiveFoodResearchWorkflow:
                     intent=port.intent,
                 )
 
-            if progress_sink is not None or self._semantic_llm_caller is not None:
+            has_cross_domain_obs = any(
+                str(getattr(obs, "source", "") or "").casefold() in {"ctrip", "geo"}
+                or str(getattr(obs, "capability", "") or getattr(obs, "operation", "") or "").startswith(("ctrip", "geo."))
+                for obs in state.observations
+            )
+            if port.corpus_tool_invoked and has_cross_domain_obs and not port.external_xhs_invoked:
+                # Multi-turn hotel/commute/itinerary turn reusing Turn-1 dining candidates:
+                # hydrate quietly from local verified DB cache without triggering slow live Dianping browser challenges.
+                adaptation = await self._fallback_hydrate_from_db_cache(
+                    adaptation,
+                    port=port,
+                    findings=state.findings,
+                    controversies=state.controversies,
+                    run_id=run_id,
+                )
+            elif progress_sink is not None or self._semantic_llm_caller is not None:
                 adaptation = await self._hydrate_top_dianping_candidates(
                     adaptation,
                     port=port,
@@ -1718,6 +2663,8 @@ class AdaptiveFoodResearchWorkflow:
                 semantic_candidates=tuple(port.semantic_candidates),
                 corpus_reused=port.corpus_tool_invoked,
                 external_xhs_crawled=port.external_xhs_invoked,
+                shared_xhs_pool_reused=port.shared_xhs_pool_reused,
+                geo_direct_hits=port.geo_direct_hits,
             )
             if (
                 not execution.response.recommendations
@@ -1758,6 +2705,34 @@ class AdaptiveFoodResearchWorkflow:
                     )
                     execution.response.recommendations = reranked
                     context.last_recommendations = {r.name: r.to_dict() for r in reranked}
+            if (
+                not execution.response.recommendations
+                and getattr(context, "pinned_shops", None)
+                and not is_city_switched
+            ):
+                with suppress(Exception):
+                    pinned_recs = [
+                        _recommendation_from_corpus_dict(rdict)
+                        for rdict in context.pinned_shops
+                        if isinstance(rdict, Mapping) and rdict.get("name")
+                    ]
+                    if pinned_recs:
+                        execution.response.recommendations = pinned_recs
+                        execution.response.status = "ok"
+                        execution.response.error_message = None
+            spatial_plan = extract_spatial_plan(
+                state,
+                recommendations=execution.response.recommendations,
+                pinned_shops=getattr(context, "pinned_shops", None),
+                user_input=user_input,
+            )
+            if spatial_plan is not None:
+                execution.response.spatial_plan = spatial_plan
+                execution.response.status = "ok"
+                execution.response.error_message = None
+                context.last_spatial_plan = spatial_plan
+                if isinstance(execution.response.research_metadata, dict):
+                    execution.response.research_metadata["spatialPlanGenerated"] = True
             if getattr(context, "session_id", ""):
                 with suppress(Exception):
                     await append_execution_to_session_corpus(
@@ -1837,18 +2812,36 @@ class AdaptiveFoodResearchWorkflow:
     def _effective_capabilities(self, session: ManagedMcpToolSession) -> frozenset[str]:
         snapshot = session.snapshot
         projection = getattr(snapshot, "projection", ())
+        redundant_aliases = {
+            "dianping.search",
+            "dianping.detail",
+            "dianping.reviews",
+            "dianping.filters",
+            "places.filters",
+        }
         snapshot_values = {
             str(item.capability)
             for item in projection
             if getattr(item, "capability", None)
+            and str(item.capability) not in redundant_aliases
+            and not str(item.capability).startswith(("ctrip_login_", "ctrip_list_", "ctrip_resolve_", "account."))
         }
+        edge_ctx = get_edge_turn_context()
+        edge_planner_caps: set[str] = set()
+        if edge_ctx is not None and edge_ctx.executor_device_id and edge_ctx.client_capabilities:
+            for c_desc in edge_ctx.client_capabilities:
+                spec = resolve_edge_capability_spec(edge_capability_id=c_desc.capabilityId)
+                if spec is not None and (set(spec.supported_versions) & set(c_desc.schemaVersions)):
+                    edge_planner_caps.add(spec.planner_capability)
+
         if self._capabilities is None:
-            return frozenset(snapshot_values)
+            return frozenset(snapshot_values | edge_planner_caps)
         # An explicit allow-list can narrow a pinned snapshot, but never
         # expand it.  Test/fail-closed sessions without a catalog have no
         # projection, so their injected allow-list remains usable.
-        if snapshot_values:
-            return frozenset(self._capabilities & snapshot_values)
+        combined = snapshot_values | edge_planner_caps
+        if combined:
+            return frozenset(self._capabilities & combined)
         return self._capabilities
 
     def _effective_tool_capabilities(
@@ -1877,11 +2870,12 @@ class AdaptiveFoodResearchWorkflow:
             if not capability or capability not in names:
                 continue
             definition = tools_by_name.get(public_name)
-            input_schema = _capability_schema(
+            raw_input_schema = _capability_schema(
                 definition,
                 projection,
                 field_name="input_schema",
             )
+            input_schema = unwrap_single_request_input_schema(raw_input_schema)
             output_schema = _capability_schema(
                 definition,
                 projection,
@@ -1902,7 +2896,7 @@ class AdaptiveFoodResearchWorkflow:
             )
             values.append(
                 ToolCapabilityMetadata(
-                    name=public_name,
+                    name=capability,
                     capability=capability,
                     version=str(getattr(projection, "capability_version", "1.0")),
                     description=str(getattr(definition, "description", "") or ""),
@@ -1938,6 +2932,15 @@ class AdaptiveFoodResearchWorkflow:
                 )
             )
         if values:
+            covered = {str(v.capability or v.name) for v in values}
+            for missing_cap in sorted(names - covered):
+                values.append(
+                    ToolCapabilityMetadata(
+                        name=missing_cap,
+                        capability=missing_cap,
+                        description=f"Edge-negotiated capability: {missing_cap}",
+                    )
+                )
             return tuple(values)
         # A test/fail-closed session may advertise an explicit logical
         # allow-list without exposing a catalog object.  Still give Planner
@@ -2774,20 +3777,39 @@ class AdaptiveFoodResearchWorkflow:
         if target_city and target_city not in augmented_objective:
             augmented_objective = f"{target_city} {augmented_objective}"
 
+        compact_last_recs: dict[str, Any] = {}
+        for k, v in list((context.last_recommendations or {}).items())[:12]:
+            if isinstance(v, Mapping):
+                sp_v = v.get("shop_profile") if isinstance(v.get("shop_profile"), Mapping) else (
+                    v.get("shopProfile") if isinstance(v.get("shopProfile"), Mapping) else {}
+                )
+                compact_last_recs[str(k)] = {
+                    "name": str(v.get("name") or k),
+                    "location": str(v.get("location") or sp_v.get("address") or sp_v.get("region") or "")[:40] or None,
+                    "rating": v.get("rating") or sp_v.get("rating"),
+                    "average_price": v.get("average_price") or v.get("averagePrice") or sp_v.get("average_price"),
+                }
+            else:
+                compact_last_recs[str(k)] = v
+
         goal_payload: dict[str, Any] = {
             "run_id": run_id,
             "objective": augmented_objective,
             "user_request": user_input,
+            "current_clock": current_shanghai_clock(),
             "conversation_history": context.get_history_for_llm(),
             "context": {
                 "last_intent": context.last_intent,
-                "last_recommendations": context.last_recommendations,
+                "last_recommendations": compact_last_recs,
                 "excluded_shops": tuple(context.excluded_shops),
                 "accumulated_preferences": tuple(context.accumulated_preferences),
                 "target_city": context.target_city,
                 "turn_count": context.turn_count,
             },
         }
+        pinned_norm = normalize_pinboard_candidates(getattr(context, "pinned_shops", None))
+        if pinned_norm:
+            goal_payload["pinboard_candidates"] = pinned_norm
         if session_memory is not None:
             goal_payload["session_memory"] = dict(session_memory)
         if user_long_term_memory is not None and user_long_term_memory.get("available"):
@@ -2805,6 +3827,8 @@ class AdaptiveFoodResearchWorkflow:
         semantic_candidates: tuple[SemanticShopCandidate, ...] = (),
         corpus_reused: bool = False,
         external_xhs_crawled: bool = False,
+        shared_xhs_pool_reused: bool = False,
+        geo_direct_hits: int = 0,
     ) -> AdaptiveWorkflowExecution:
         adaptation = adaptation or FoodAdaptationResult()
         rejected_by_critic = _critic_rejected_shop_names(state)
@@ -2872,6 +3896,8 @@ class AdaptiveFoodResearchWorkflow:
                 "shopProfileCount": len(typed_profiles),
                 "corpusReused": corpus_reused,
                 "externalXhsCrawled": external_xhs_crawled,
+                "sharedXhsPoolReused": shared_xhs_pool_reused,
+                "geoDirectHits": geo_direct_hits,
                 "evidenceSynthesis": synthesis,
             },
             gaps=[gap.model_dump(mode="json") for gap in gaps],
@@ -3438,10 +4464,53 @@ def _observation_identity(value: Any) -> str | None:
     return None
 
 
+def _replace_obs_data(obs: Any, new_data: Any) -> Any:
+    if hasattr(obs, "model_copy"):
+        return obs.model_copy(update={"data": new_data})
+    if hasattr(obs, "__dataclass_fields__"):
+        return replace(obs, data=new_data)
+    if isinstance(obs, Mapping):
+        copied = dict(obs)
+        copied["data"] = new_data
+        return copied
+    return obs
+
+
 def _compact_observations_for_food_model(obs_seq: Iterable[Any]) -> tuple[Any, ...]:
     trimmed_obs: list[Any] = []
     for obs in obs_seq:
         data = getattr(obs, "data", None) if not isinstance(obs, Mapping) else obs.get("data")
+        cap_name = str(
+            (getattr(obs, "capability", None) or getattr(obs, "operation", None))
+            if not isinstance(obs, Mapping)
+            else (obs.get("capability") or obs.get("operation") or "")
+        )
+        src_name = str(
+            getattr(obs, "source", None)
+            if not isinstance(obs, Mapping)
+            else (obs.get("source") or "")
+        ).casefold()
+        if isinstance(data, Mapping) and "polyline" in data and data.get("status") == "ok":
+            light_geo = {k: v for k, v in data.items() if k != "polyline"}
+            trimmed_obs.append(_replace_obs_data(obs, light_geo))
+            continue
+        # Never erase ctrip / geo observations into food_projection summary_note!
+        if src_name in {"ctrip", "geo"} or cap_name.startswith(("ctrip", "geo.")):
+            if isinstance(data, Mapping) and len(str(data)) > 14_000:
+                compact_cross = dict(data)
+                if isinstance(compact_cross.get("items"), list) and len(compact_cross["items"]) > 8:
+                    compact_cross["items"] = compact_cross["items"][:8]
+                trimmed_obs.append(_replace_obs_data(obs, compact_cross))
+            else:
+                trimmed_obs.append(obs)
+            continue
+        if isinstance(data, Mapping) and data.get("corpus_reused") and len(str(data)) > 10_000:
+            compact_corpus = {
+                k: v for k, v in data.items() if k != "comments"
+            }
+            compact_corpus["comment_count_trimmed"] = len(data.get("comments") or ())
+            trimmed_obs.append(_replace_obs_data(obs, compact_corpus))
+            continue
         serialized_len = len(str(data)) if data is not None else 0
         if serialized_len <= 10_000:
             trimmed_obs.append(obs)
@@ -3451,24 +4520,11 @@ def _compact_observations_for_food_model(obs_seq: Iterable[Any]) -> tuple[Any, .
             "item_count": len(
                 food_provider_items(
                     data,
-                    operation=str(
-                        getattr(obs, "capability", None)
-                        if not isinstance(obs, Mapping)
-                        else obs.get("capability") or ""
-                    ),
+                    operation=cap_name,
                 )
             ),
         }
-        if hasattr(obs, "model_copy"):
-            trimmed_obs.append(obs.model_copy(update={"data": compact_summary}))
-        elif hasattr(obs, "__dataclass_fields__"):
-            trimmed_obs.append(replace(obs, data=compact_summary))
-        elif isinstance(obs, Mapping):
-            copied = dict(obs)
-            copied["data"] = compact_summary
-            trimmed_obs.append(copied)
-        else:
-            trimmed_obs.append(obs)
+        trimmed_obs.append(_replace_obs_data(obs, compact_summary))
     return tuple(trimmed_obs)
 
 
@@ -3554,17 +4610,21 @@ def _enrich_goal(
                 "因此，在循环内部无需因为 food_projection.profiles 为空或 follow_up_candidates 存在 places.search 而继续循环！"
             ),
             "session_memory_and_autonomous_tool_strategy": (
-                "【多轮意图理解与上下文复用/拓新自主决策准则（核心铁律）】：\n"
-                "1. Planner 首轮（round_index=0）工具选择准则——先看 goal.session_memory.available：\n"
-                "   - 当 goal.session_memory.available=false（首轮检索或已切换到不同城市）：直接调用精炼的 notes.search（2～3个核心词）。\n"
-                "   - 当 goal.session_memory.available=true（同城多轮会话！注意：session_memory 与 conversation_history 仅为索引文字，不会自动生成本轮推荐卡片，任何要保留或复用的历史门店都必须通过 session.corpus_search 或 session.shop_dossier 载入本轮证据流！）：\n"
-                "     (a) 【门店对比/单店细节追问】：仅调用 session.shop_dossier。\n"
-                "     (b) 【已有候选充足 -> 仅纯复用】：若 candidate_index 中已有 >=3 家可能契合本轮新条件的候选门店，且用户未要求额外再去搜新店/新商圈，第 0 轮【只输出 session.corpus_search】，严禁同时输出 notes.search！\n"
-                "     (c) 【已有候选不足(<3家) 或 混合拓新 -> 双工具并行】：若 candidate_index 中可能契合本轮条件的门店仅有 0～2 家（<3家），或者用户明确要求『保留旧店 + 再搜新店/新品类/新商圈』，第 0 轮【必须同时输出两个动作】：动作1 调用 session.corpus_search（挖掘长评论深处遗珠并把已有契合旧店载入本轮卡片流，绝不可漏调！）+ 动作2 调用精炼的 notes.search（2～3个核心词增量补采新店）！\n"
-                "2. Critic 轮末充足度与停止准则：\n"
-                "   - 只要当前 food_projection.entities 中 candidate=true 的契合候选门店已达到 >=3 家（或者对比/单店细节追问已拿到目标门店证据），"
-                "且用户明确要求的额外新店/新品类检索（若有）也已完成，【必须立即设 stop=true】！（大众点评补全会在 stop=true 后自动运行，切勿因 profiles 为空而设 stop=false！）\n"
-                "   - 若第 0 轮仅调用了 session.corpus_search，但筛出的契合候选门店 <3 家，则设 stop=false, replan_required=true，由第 1 轮调用 notes.search 增量补新！"
+                "【多轮意图理解、上下文空间记忆与跨域工具自主编排准则】：\n"
+                "1. Planner 工具编排准则——根据用户真实目标与信息依赖关系自主组合原子工具，严禁套用死板单一模板：\n"
+                "   - 当 `goal.session_memory.available=false` 且需发掘本地美食：调用精炼的 `notes.search`（2～3个核心词）。\n"
+                "   - 当 `goal.session_memory.available=true`（同城多轮会话！注意：`session_memory` 仅为索引摘要，凡需复用历史餐饮候选或提取其所在商圈/街区位置，必须调用 `session.corpus_search` 或 `session.shop_dossier` 载入证据流）：\n"
+                "     (a) 【门店对比/单店细节追问】：调用 `session.shop_dossier`。\n"
+                "     (b) 【纯美食细分筛选】：若 `candidate_index` 中已有 >=3 家可能契合的门店且未要求拓新，调用 `session.corpus_search`（无需重复调 `notes.search`）；若 <3 家或要求拓新，并行输出 `session.corpus_search` + `notes.search`。\n"
+                "     (c) 【跨领域协同推理（如『结合前面美食位置找通勤方便的酒店 + 看酒店评价 + 规划路线/车次』）】：\n"
+                "         * 先提取/筛选符合条件的餐饮候选集合及其聚集区域（调用 `session.corpus_search`，并结合 `session_memory.spatial_clusters` 识别核心区县/老街/景区，例如『海陵区 泰州老街 凤城河』）；\n"
+                "         * 调用携程酒店工具 `ctrip_hotel_search`（准确传入 `city`、`check_in` 如『本周五』、`area` 核心餐饮聚集商圈、`brands` 品牌偏好如 `['华住会', '如家']`、`max_price` 预算上限、`min_open_or_renovation_year` 如 `2024`、`bed_preference` 床型偏好），获取真实房价、开业/装修年份与 `GCJ-02` 坐标（可在第 0 轮与 `session.corpus_search` 并行调用，或在第 0 轮拿到精确门店商圈后于第 1 轮调用）；\n"
+                "         * 对排名前 2～3 家的重点候选酒店，调用 `ctrip_hotel_reviews`（传入数字 `hotel_id`）深挖真实住客评价（核验隔音、新装修气味、卫生与出行便利度）；\n"
+                "         * 紧接着调用高德路网工具 `geo.distance_matrix`（将候选酒店坐标/名称作为 `origins`，将筛出的代表性早茶/小吃/中餐门店作为 `destinations`）及 `geo.route_plan`（为首选酒店到核心美食点生成带清晰 `label` 的真实轨迹），用实测公里数与通行分钟数验证通勤便利性！\n"
+                "2. Critic 轮末完备性评估与停止准则（严禁在跨域目标未完成时提前早停！）：\n"
+                "   - Critic 必须对照 `goal.user_request` 逐项核查所有子目标是否均已获得真实工具观测（`state.observations`）：\n"
+                "     * 若本轮仅为【纯餐饮推荐/筛选】：当 `food_projection.entities` 中契合候选门店 >=3 家（或对比追问已获证据）时，立即设 `stop=true`（大众点评补全在 `stop=true` 后自动运行）。\n"
+                "     * 若本轮包含【酒店筛选 / 车次航班 / 通勤路程测算 / 行程时间窗】：**绝对严禁仅因餐饮候选已满 3 家就设 `stop=true`！** 必须保持 `stop=false, replan_required=true` 推进下一轮，直至：(i) `ctrip_hotel_search` 已返回真实酒店价格/年份/坐标且重点候选已完成 `ctrip_hotel_reviews` 口碑核验，且 (ii) 若涉及通勤方便、距离远近或路线衔接，`geo.distance_matrix` / `geo.route_plan` 已完成酒店与目标餐饮店之间的实测路网计算后，方可设 `stop=true`！"
             ),
             "long_term_user_memory_and_travel_synergy": (
                 "【跨会话长期记忆与出行协同准则】：\n"
@@ -3572,6 +4632,15 @@ def _enrich_goal(
                 "若用户本轮未限定具体风味，优先结合其 taste_preferences 与 inferred_affinities 构造精炼搜索词。\n"
                 "2. 若用户明确追忆过往会话或收藏（如『我之前搜过/收藏过的那家烧烤叫啥』），调用 user.memory_search 跨会话召回。\n"
                 "3. 若当前工具池包含 ctrip_* 工具且用户同时询问高铁/航班/酒店住宿，可在检索美食的同时协同调用携程工具补全车次或酒店信息。"
+            ),
+            "spatial_temporal_and_itinerary_reasoning": (
+                "【开放式空间路网、时间窗与多方行程协同推理准则（拒绝心算瞎猜，自由组合原子工具实测）】：\n"
+                "当工具池包含 `geo.*`（`geo.resolve_location`, `geo.search_around`, `geo.route_plan`, `geo.distance_matrix`, `geo.weather`, `geo.time_check`）或 `ctrip_*` 时：\n"
+                "0. **Planner 第 0 轮铁律（严禁零工具心算路程与时间）**：只要用户诉求涉及路线、路程耗时、几点出发、酒店休整衔接、营业打烊/截单判定或多人异地汇合，即便 `goal.pinboard_candidates` 已给出餐厅坐标与营业时间，Planner 在第 0 轮**绝对严禁设 `stop=true` 或返回空 `actions`**！必须调用真实的 `geo.*` 工具（如 `geo.route_plan`、`geo.distance_matrix`、`geo.time_check`）获取真实路网耗时、折线轨迹与时间窗校验结果！\n"
+                "1. **利用备选篮与基准时钟**：查看 `goal.current_clock` 获取真实当前时刻，查看 `goal.pinboard_candidates` 获取用户备选店铺（若其已带 `location_coord` / `opening_hours`，可直接传入 `geo.route_plan` / `geo.distance_matrix` / `geo.time_check`，无需重复爬取小红书；仅当备选店全部打烊不合时宜或需在新折中区域补找新店时，才组合调用 `geo.search_around` / `notes.search`）。\n"
+                "2. **锚点落盘与多点比选**：用户口述的车站/酒店/地标（如『湖州站』『喜来登酒店』『南浔古镇』）可直接作为地名传给 `geo.route_plan` 或 `geo.distance_matrix`（服务端自动解析坐标），也可调用 `geo.resolve_location` / `ctrip_hotel_search`；多候选店或双人异地汇合优先调用 `geo.distance_matrix` 比选耗时。\n"
+                "3. **真实轨迹与多角色路线**：对拟推荐或对比的关键出行路段（如『第一段：湖州站→喜来登』『第二段：喜来登→叶记牛肉火锅』『朋友出发：南浔古镇→叶记牛肉火锅』），必须调用 `geo.route_plan` 并传入清晰的 `label` 参数，前端地图沙盘将据此绘制真实 `GCJ-02` 多色轨迹折线。\n"
+                "4. **营业截单、排队并发与 Critic 收敛**：调用 `geo.time_check` 校验顺延到店时刻是否遭遇打烊或截单风险；当 `state.observations` 中已有成功的 `geo.route_plan` / `geo.time_check` 实测结果足以支撑行程与汇合方案时，Critic 立即设 `stop=true`（纯行程/汇合轮次无需强求新抓 >=3 家小红书门店）。"
             ),
         }
         projection["domain_policy"] = domain_policy

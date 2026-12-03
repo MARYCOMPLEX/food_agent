@@ -920,6 +920,22 @@
             "description": "本次查询指定使用的大模型标识（model_id 或 model_name）",
             "title": "Model"
           },
+          "pinnedShops": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "用户加入行程备选篮的候选门店列表（含坐标、营业时间、排队与口碑摘要）",
+            "title": "Pinnedshops"
+          },
           "platforms": {
             "description": "本次允许使用的 MCP 平台；默认先取 XHS 评论，再用点评补充店铺档案",
             "items": {

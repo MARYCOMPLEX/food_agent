@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
 
-from food_agent.contracts import PlatformChannel
+from food_agent.contracts import ClientCapabilityDescriptor, PlatformChannel
 
 # =============================================================================
 # Loading Steps
@@ -40,7 +40,14 @@ class UnifiedSearchRequest(BaseModel):
     query: str | None = Field(None, description="搜索查询（新查询/追问时必填）")
     sessionId: str | None = Field(None, description="会话ID（复用现有会话时填写）")
     model: str | None = Field(None, description="本次查询指定使用的大模型标识（model_id 或 model_name）")
-    location: dict[str, float] | None = Field(None, description="位置坐标 {lat, lng}")
+    location: dict[str, Any] | None = Field(
+        None,
+        description="位置坐标 {lat, lng, coordType?: 'WGS84'|'GCJ02', consentScope?: 'request_only'}",
+    )
+    clientCapabilities: list[ClientCapabilityDescriptor] | None = Field(
+        default=None,
+        description="端侧执行能力协商声明列表（M1 端云混合 MCP 握手）",
+    )
     platforms: list[str] = Field(
         default_factory=lambda: [
             PlatformChannel.XHS_PC.value,
@@ -59,6 +66,10 @@ class UnifiedSearchRequest(BaseModel):
     history: list[dict[str, Any]] | None = Field(
         default=None,
         description="会话历史记录（多轮对话上下文）",
+    )
+    pinnedShops: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="用户加入行程备选篮的候选门店列表（含坐标、营业时间、排队与口碑摘要）",
     )
 
     @field_validator("platforms")

@@ -21,6 +21,9 @@
   </p>
 </div>
 
+> **📢 项目演进公告（2026-12-03）**：本仓库为 **Food Agent 全栈服务端版本**（FastAPI + Temporal + PostgreSQL + Redis + 独立 MCP 集群），已完成端云协同与 Android 基线并归档维护。  
+> 后续主力开发已全面转向**纯移动端零部署版本 👉 [MARYCOMPLEX/where-in](https://github.com/MARYCOMPLEX/where-in)**：将 Agent 大脑及小红书、大众点评、携程、高德全部 MCP 能力内置到手机端，无需自建服务器，填入 Key 即可随时随地使用。详见 [CHANGELOG.md](CHANGELOG.md)。
+
 <p align="center">
   <img src="docs/assets/showcase.gif" width="100%" alt="Food Agent 全流程实测演示动图" />
 </p>

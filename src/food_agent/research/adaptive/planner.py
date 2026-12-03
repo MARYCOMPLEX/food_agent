@@ -824,9 +824,11 @@ class AdaptivePlanner:
             run_id=run_id,
             role=self.model_role,
             instruction=(
-                "Create the next bounded research plan. "
-                "Only emit semantic typed actions with dependencies and idempotency keys. "
-                "All action arguments must be literal strings/numbers, never template placeholders like ${binding:...}. "
+                "Create the next bounded research plan to satisfy every dimension of goal.user_request / goal.objective. "
+                "Only emit semantic typed actions using exact `capability` names from `tool_capabilities`, with dependencies and idempotency keys. "
+                "Compose multi-domain tools autonomously when needed (e.g., `session.*` memory filtering, `ctrip_*` hotel search & guest reviews, `geo.*` distance matrix / route planning / time checks, `notes.*` comment mining). "
+                "Set `estimated_tokens` to 0 on external `tool_call` actions. "
+                "All action arguments must be literal strings/numbers/arrays, never template placeholders like ${binding:...}. "
                 f"This is the {mode} rolling-horizon turn {round_index}."
             ),
             context=context,

@@ -42,11 +42,17 @@ from food_agent.config import get_settings
 from food_agent.contracts import (
     AgentToolExecutionContext,
     AgentToolPolicy,
+    ClientCapabilityDescriptor,
     ContractPayload,
+    EdgeTurnContext,
+    EphemeralOriginMeta,
     PlatformChannel,
     RemoteSideEffect,
     ResearchRequest,
     TaskEvent,
+    bind_edge_turn_context,
+    resolve_edge_capability_spec,
+    set_edge_mcp_runtime,
 )
 from food_agent.events.bus import get_event_bus, shutdown_event_bus
 from food_agent.foundation import (
@@ -73,6 +79,12 @@ from food_agent.services.user_storage import get_user_storage_service
 
 
 def _configure_worker_logging(log_level: str) -> None:
+    from food_agent.services.edge_mcp.ephemeral_origin import redact_loguru_record
+
+    logger.remove()
+    logger.configure(patcher=redact_loguru_record)
+    logger.add(sys.stderr, level=log_level.upper(), diagnose=False)
+
     class _InterceptHandler(logging.Handler):
         def emit(self, record: logging.LogRecord) -> None:
             try:
@@ -97,13 +109,20 @@ def _create_dynamic_agent_tool_catalog(
         return None
     all_channels = set()
     all_caps = set()
+    excluded_prefixes = ("ctrip_login_", "ctrip_list_", "ctrip_resolve_", "account.")
     for cfg in reg.configs:
         for ch in cfg.channels:
             all_channels.add(ch)
             try:
                 for tool in reg.tools_for(ch):
-                    if tool.capability and tool.side_effect == RemoteSideEffect.READ_ONLY:
-                        all_caps.add(tool.capability)
+                    cap = tool.capability or ""
+                    if (
+                        cap
+                        and tool.side_effect == RemoteSideEffect.READ_ONLY
+                        and not cap.startswith(excluded_prefixes)
+                        and not cap.endswith(".filters")
+                    ):
+                        all_caps.add(cap)
             except Exception:
                 pass
     if not all_channels:
@@ -119,9 +138,19 @@ def _create_dynamic_agent_tool_catalog(
         "dianping.detail",
         "dianping.reviews",
         "ctrip_hotel_search",
+        "ctrip_hotel_detail",
+        "ctrip_hotel_reviews",
         "ctrip_flight_search",
         "ctrip_train_search",
         "ctrip_bus_search",
+        "ctrip_ground_transport_options",
+        "ctrip_location_search",
+        "geo.resolve_location",
+        "geo.search_around",
+        "geo.route_plan",
+        "geo.distance_matrix",
+        "geo.weather",
+        "geo.time_check",
     }
     policy = AgentToolPolicy(
         enabled=True,
@@ -320,6 +349,57 @@ async def main() -> None:
     session_manager = await get_session_manager()
     await get_event_bus(require_redis=True)
 
+    from food_agent.services.edge_mcp import EdgeMcpRuntime
+    from food_agent.services.shared_knowledge_store import get_shared_knowledge_store
+
+    async def _worker_cloud_fallback_executor(
+        capability_id: str,
+        schema_version: str,
+        args: dict[str, Any],
+        meta: dict[str, Any],
+    ) -> dict[str, Any]:
+        del schema_version, meta
+        spec = resolve_edge_capability_spec(edge_capability_id=capability_id)
+        if spec is None:
+            return {"_result_status": "error", "error_code": "UNKNOWN_FALLBACK_CAPABILITY"}
+        plat = PlatformChannel(spec.platform)
+        mcp_sess = await dynamic_research_session()
+        try:
+            await mcp_sess.open(
+                AgentToolExecutionContext(
+                    tenant_ref="default",
+                    platforms=(plat,),
+                    account_refs={plat.value: "default"},
+                )
+            )
+            call_res = await mcp_sess.call(plat, spec.planner_capability, args)
+            if not call_res.success:
+                return {
+                    "_result_status": "error",
+                    "error_code": call_res.error_code or "CLOUD_MCP_FAILED",
+                    "message": call_res.error_message,
+                }
+            if isinstance(call_res.data, dict):
+                return dict(call_res.data)
+            return {"items": call_res.data if isinstance(call_res.data, list) else []}
+        finally:
+            await mcp_sess.close()
+
+    worker_edge_runtime: EdgeMcpRuntime | None = None
+    pg_pool = await storage.ensure_active_pool()
+    if pg_pool is not None:
+        worker_edge_runtime = EdgeMcpRuntime(
+            pg_pool,
+            event_bus_getter=lambda: get_event_bus(require_redis=True),
+            reliable_event_bus=event_bus,
+            redis_url=redis_url,
+            cloud_fallback_executor=_worker_cloud_fallback_executor,
+            expired_shared_cleanup_fn=get_shared_knowledge_store().purge_expired_shared_records,
+        )
+        set_edge_mcp_runtime(worker_edge_runtime)
+        worker_edge_runtime.start_background_loops(interval_seconds=1.0)
+        logger.info("Worker EdgeMcpRuntime ready (Waiter + OutboxRelay + FallbackWorker + Sweeper)")
+
     async def _periodic_registry_refresh() -> None:
         while True:
             try:
@@ -393,6 +473,11 @@ async def main() -> None:
             if isinstance(req.public_inputs, dict)
             else None
         )
+        if isinstance(req.public_inputs, dict) and "pinned_shops" in req.public_inputs:
+            await search_state.update_state(
+                session_id,
+                pinned_shops=deepcopy(req.public_inputs["pinned_shops"]),
+            )
 
         logger.info(
             f"Executing research task: task_id={value.task_id} session_id={session_id} "
@@ -409,16 +494,55 @@ async def main() -> None:
                 message=message,
             )
 
-        # Execute investigation workflow using standard streaming runner
-        await search_tasks.run_stream_search(
-            session_id=session_id,
-            query=query,
-            tool_context=tool_context,
-            model=requested_model,
-            subject_ref=req.identity.subject_ref if req.identity else None,
-            raise_on_error=True,
-            v1_progress_callback=_on_step_progress,
+        # Build EdgeTurnContext from public_inputs (never carries raw GPS coordinates!)
+        pub = req.public_inputs if isinstance(req.public_inputs, dict) else {}
+        raw_caps = pub.get("client_capabilities") or []
+        parsed_caps = tuple(
+            ClientCapabilityDescriptor.model_validate(c)
+            for c in raw_caps
+            if isinstance(c, dict)
         )
+        executor_dev_id = (
+            str(pub.get("executor_device_id") or "").strip() or None
+        )
+        raw_origin_meta = pub.get("ephemeral_origin")
+        origin_meta = (
+            EphemeralOriginMeta.model_validate(raw_origin_meta)
+            if isinstance(raw_origin_meta, dict)
+            else None
+        )
+        origin_unavail = (
+            str(pub.get("ephemeral_origin_unavailable") or "").strip() or None
+        )
+        edge_turn_ctx = EdgeTurnContext(
+            task_id=value.task_id,
+            turn_id=str(value.turn_id or "1"),
+            session_id=session_id,
+            executor_device_id=executor_dev_id,
+            client_capabilities=parsed_caps,
+            ephemeral_origin_meta=origin_meta,
+            ephemeral_origin_unavailable_reason=origin_unavail,
+        )
+
+        # Execute investigation workflow using standard streaming runner
+        try:
+            with bind_edge_turn_context(edge_turn_ctx):
+                await search_tasks.run_stream_search(
+                    session_id=session_id,
+                    query=query,
+                    tool_context=tool_context,
+                    model=requested_model,
+                    subject_ref=req.identity.subject_ref if req.identity else None,
+                    raise_on_error=True,
+                    v1_progress_callback=_on_step_progress,
+                )
+        finally:
+            if origin_meta is not None and worker_edge_runtime is not None:
+                await worker_edge_runtime.release_ephemeral_origin(
+                    task_id=value.task_id,
+                    turn_id=str(value.turn_id or "1"),
+                    holder_url=origin_meta.holderUrl,
+                )
 
         state = await search_state.load_state(session_id) or {}
         if state.get("status") == "error":
@@ -462,6 +586,9 @@ async def main() -> None:
             await registry_refresh_task
         except asyncio.CancelledError:
             pass
+        if worker_edge_runtime is not None:
+            await worker_edge_runtime.stop_background_loops()
+            set_edge_mcp_runtime(None)
         if storage.is_initialized:
             await storage.close()
         await session_manager.close()

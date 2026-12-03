@@ -177,3 +177,11 @@ docs/*
 
 # Local binaries
 bin/
+
+# ----- Android App Build Artifacts -----
+android-app/.gradle/
+android-app/.kotlin/
+android-app/local.properties
+android-app/app/build/
+*.apk
+*.aab

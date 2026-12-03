@@ -229,17 +229,17 @@ class AdaptiveCritic:
             run_id=_run_id(state),
             role=self.model_role,
             instruction=(
-                "Critique the latest research observations. Identify unsupported "
-                "claims, new disputes, missing evidence, and whether to stop. "
-                "If research should continue to verify shops or disputes, set stop=false and "
-                "replan_required=true (or append actions). If research is complete, set stop=true. "
+                "Critique the latest research observations against ALL dimensions of `goal.user_request` / `goal.objective` "
+                "(including dining candidates, hotel/lodging search & authentic hotel guest reviews via `ctrip_*`, transit, and measured road-network commute distances/routes/time windows via `geo.*` when those capabilities are available in `tool_capabilities`). "
+                "Identify unsupported claims, new disputes, missing cross-domain evidence, and whether to stop. "
+                "NEVER set stop=true merely because dining candidates are present if the user also requested hotel selection, hotel reviews, or commute/route verification that has not yet been observed! "
+                "If any requested dimension still lacks grounded tool observations, set stop=false and "
+                "replan_required=true (or append actions). Only when all user sub-goals are grounded in observations, set stop=true. "
                 "For every finding, emit a concise statement and include its "
                 "evidence_refs when the observation supports it. Put the final "
                 "user-safe conclusion in reason and repeat the relevant refs in "
                 "evidence_refs. Do not claim a finding is supported when its "
-                "source is missing. When needed, append typed verification "
-                "actions; return only the strict critique object and never call "
-                "tools."
+                "source is missing. Return only the strict critique object and never call tools."
             ),
             context=context,
             output_schema=self.output_schema,

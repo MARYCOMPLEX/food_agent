@@ -9,6 +9,7 @@ import {
 import { MarkdownContent } from '../../shared/markdown/MarkdownContent'
 import { ActionCard } from './ToolCard'
 import { MerchantResultsView, type FavoriteMerchantMeta } from './MerchantResultsView'
+import { SpatialItineraryCanvas } from '../spatial/SpatialItineraryCanvas'
 import { FoodAgentIcon } from '../brand/FoodAgentIcon'
 import { polishAssistantSummary } from '../../lib/food-text'
 import { kindBadge, kindVars, resolveHue } from '../../lib/kind-color'
@@ -59,6 +60,7 @@ export interface ConversationProps {
   isRunning?: boolean
   mcpServiceNames?: string[]
   favorites?: string[]
+  pinnedIds?: string[]
   suggestions?: string[]
   onSendPrompt: (prompt: string) => void
   onRetryTool?: (toolId: string, target?: string, runId?: string) => void
@@ -73,6 +75,11 @@ export interface ConversationProps {
   onAddToCompare?: (
     rec: ResearchRecommendationViewV1,
     profile?: ResearchProfileViewV1 | null,
+  ) => void
+  onTogglePin?: (
+    rec: ResearchRecommendationViewV1,
+    profile?: ResearchProfileViewV1 | null,
+    fallbackId?: string,
   ) => void
   onToggleFavorite?: (recId: string, title: string, meta?: FavoriteMerchantMeta) => void
   onFollowUpShop?: (shopTitle: string) => void
@@ -92,6 +99,7 @@ export function Conversation({
   isRunning = false,
   mcpServiceNames = [],
   favorites = [],
+  pinnedIds = [],
   suggestions = [],
   onSendPrompt,
   onRetryTool,
@@ -101,6 +109,7 @@ export function Conversation({
   onCopyText,
   onOpenProfile,
   onAddToCompare,
+  onTogglePin,
   onToggleFavorite,
   onFollowUpShop,
   onOpenControversies,
@@ -214,6 +223,8 @@ export function Conversation({
                     message={msg}
                     isLatest={isLatestAssistant}
                     favorites={favorites}
+                    pinnedIds={pinnedIds}
+                    onSendPrompt={onSendPrompt}
                     onRetryTool={onRetryTool}
                     onApproveTool={onApproveTool}
                     onRejectTool={onRejectTool}
@@ -223,6 +234,7 @@ export function Conversation({
                     onCopyText={onCopyText}
                     onOpenProfile={onOpenProfile}
                     onAddToCompare={onAddToCompare}
+                    onTogglePin={onTogglePin}
                     onToggleFavorite={onToggleFavorite}
                     onFollowUpShop={onFollowUpShop}
                     onOpenControversies={onOpenControversies}
@@ -299,6 +311,8 @@ function AssistantBlock({
   message,
   isLatest,
   favorites,
+  pinnedIds = [],
+  onSendPrompt,
   onRetryTool,
   onApproveTool,
   onRejectTool,
@@ -306,6 +320,7 @@ function AssistantBlock({
   onCopyText,
   onOpenProfile,
   onAddToCompare,
+  onTogglePin,
   onToggleFavorite,
   onFollowUpShop,
   onOpenControversies,
@@ -313,6 +328,8 @@ function AssistantBlock({
   message: ChatMessage
   isLatest: boolean
   favorites: string[]
+  pinnedIds?: string[]
+  onSendPrompt?: (prompt: string) => void
   onRetryTool?: (toolId: string, target?: string, runId?: string) => void
   onApproveTool?: (toolId: string) => void
   onRejectTool?: (toolId: string, markBlocked?: boolean) => void
@@ -325,6 +342,11 @@ function AssistantBlock({
   onAddToCompare?: (
     rec: ResearchRecommendationViewV1,
     profile?: ResearchProfileViewV1 | null,
+  ) => void
+  onTogglePin?: (
+    rec: ResearchRecommendationViewV1,
+    profile?: ResearchProfileViewV1 | null,
+    fallbackId?: string,
   ) => void
   onToggleFavorite?: (recId: string, title: string, meta?: FavoriteMerchantMeta) => void
   onFollowUpShop?: (shopTitle: string) => void
@@ -396,14 +418,24 @@ function AssistantBlock({
         </div>
       )}
 
+      {/* 空间路网轨迹与时间窗动态沙盘（仅当本轮调用了地理/出行工具时渲染） */}
+      {message.spatialPlan && (
+        <SpatialItineraryCanvas
+          plan={message.spatialPlan}
+          onSendFollowUp={!message.isStreaming ? onSendPrompt : undefined}
+        />
+      )}
+
       {/* 结构化结果视图（紧凑双列卡片 / 对比表格 / 精简列表） */}
       {recs.length > 0 && (
         <MerchantResultsView
           recommendations={recs}
           profiles={profiles}
           favorites={favorites}
+          pinnedIds={pinnedIds}
           onOpenProfile={onOpenProfile}
           onAddToCompare={onAddToCompare}
+          onTogglePin={onTogglePin}
           onToggleFavorite={onToggleFavorite}
           onFollowUpShop={onFollowUpShop}
         />

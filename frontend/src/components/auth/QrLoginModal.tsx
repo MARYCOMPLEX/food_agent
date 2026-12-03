@@ -57,6 +57,8 @@ export function QrLoginModal({ isOpen, platform, accountRef = 'default', onClose
   const [imageRetryCount, setImageRetryCount] = useState<number>(0)
   const [hasQrLoaded, setHasQrLoaded] = useState<boolean>(false)
   const [browserMode, setBrowserMode] = useState<boolean>(false)
+  const [clientTabMode, setClientTabMode] = useState<boolean>(false)
+  const [helperCommand, setHelperCommand] = useState<string>('')
   const [launchingBrowser, setLaunchingBrowser] = useState<boolean>(false)
   const [showCookiePanel, setShowCookiePanel] = useState<boolean>(false)
   const [cookieInput, setCookieInput] = useState<string>('')
@@ -174,6 +176,16 @@ export function QrLoginModal({ isOpen, platform, accountRef = 'default', onClose
       const flowId = (flow as any)?.flow_id
       if (!flowId) {
         throw new Error('未能启动本机浏览器辅助登录会话')
+      }
+      const launchMode = String((flow as any)?.launch_mode || 'server_gui')
+      const loginUrl = String((flow as any)?.login_url || 'https://www.xiaohongshu.com/explore')
+      if (launchMode === 'client_tab') {
+        setClientTabMode(true)
+        setHelperCommand(String((flow as any)?.helper_command || '.\\.venv\\Scripts\\python.exe scripts\\xhs_browser_login.py'))
+        setShowCookiePanel(true)
+        window.open(loginUrl, '_blank', 'noopener,noreferrer')
+      } else {
+        setClientTabMode(false)
       }
       activeFlowIdRef.current = flowId
       setBrowserMode(true)
@@ -518,7 +530,7 @@ export function QrLoginModal({ isOpen, platform, accountRef = 'default', onClose
           ) : browserMode ? (
             <div
               style={{
-                width: 220,
+                width: clientTabMode ? 270 : 220,
                 minHeight: 190,
                 display: 'flex',
                 flexDirection: 'column',
@@ -529,16 +541,30 @@ export function QrLoginModal({ isOpen, platform, accountRef = 'default', onClose
                 border: '1px solid #b7eb8f',
                 padding: 16,
                 textAlign: 'center',
-                gap: 12,
+                gap: 10,
               }}
             >
               <Spin />
               <Typography.Text strong style={{ fontSize: 13, color: '#389e0d' }}>
-                已拉起本机浏览器窗口
+                {clientTabMode ? '已在当前浏览器新标签页打开小红书' : '已拉起本机浏览器窗口'}
               </Typography.Text>
               <Typography.Text type="secondary" style={{ fontSize: 12, lineHeight: 1.5 }}>
-                请在弹出的浏览器中完成小红书扫码登录（如遇旋转验证码请一并完成），成功后将自动同步会话。
+                {clientTabMode
+                  ? '当前后端运行在隔离后台会话中。请在新标签页登录后于下方粘贴 Cookie，或在本地终端执行一键扫码脚本（完成后此处自动生效）：'
+                  : '请在弹出的浏览器中完成小红书扫码登录（如遇旋转验证码请一并完成），成功后将自动同步会话。'}
               </Typography.Text>
+              {clientTabMode && helperCommand && (
+                <Button
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() => {
+                    navigator.clipboard?.writeText(helperCommand)
+                    showToast('已复制本地终端一键扫码命令', 'success')
+                  }}
+                >
+                  复制终端一键扫码命令
+                </Button>
+              )}
             </div>
           ) : qrImageUrl ? (
             <div
@@ -685,10 +711,10 @@ export function QrLoginModal({ isOpen, platform, accountRef = 'default', onClose
                     type={isSecondaryVerification ? 'primary' : 'default'}
                     icon={<GlobalOutlined />}
                     loading={launchingBrowser}
-                    disabled={browserMode && step === 'ready'}
+                    disabled={launchingBrowser}
                     onClick={handleStartBrowserLogin}
                   >
-                    打开本机浏览器扫码验证
+                    {browserMode && step === 'ready' ? '重新弹出本机浏览器窗口' : '打开本机浏览器扫码验证'}
                   </Button>
                   <Button
                     size="small"

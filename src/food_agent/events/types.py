@@ -31,6 +31,9 @@ class SearchEventType(str, Enum):
     # 流式文本增量
     CHUNK = "chunk"
 
+    # 端侧定向工具调用（仅下发给已验签的 target_device_id）
+    CLIENT_TOOL_CALL = "client_tool_call"
+
     # 最终状态
     RESULT = "result"
     ERROR = "error"

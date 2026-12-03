@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom'
 import { ConfigProvider, Drawer, Tabs, theme as antdTheme } from 'antd'
 import {
   BookOpen,
+  Compass,
   GitCompare,
   Moon,
   PanelLeftClose,
@@ -37,6 +38,7 @@ import { EvidenceTimeline } from '../../components/research-surface/EvidenceTime
 import { ControversyPanel } from '../../components/research-surface/ControversyPanel'
 import { RestaurantComparisonModal } from '../../components/restaurant/RestaurantComparisonModal'
 import { ShopProfileDrawer } from '../../components/research-surface/ShopProfileDrawer'
+import { PinboardDrawer, type PinnedShopItem } from '../../components/spatial/PinboardDrawer'
 import { QrLoginModal } from '../../components/auth/QrLoginModal'
 import {
   UserCenterDrawer,
@@ -211,6 +213,10 @@ export function UnifiedChatWorkbench() {
   const [remoteHistory, setRemoteHistory] = useState<RemoteHistoryRecord[]>([])
   const [compareList, setCompareList] = useState<Restaurant[]>([])
   const [isCompareModalOpen, setIsCompareModalOpen] = useState(false)
+  const [pinnedShops, setPinnedShops] = useState<PinnedShopItem[]>(() =>
+    storage.get<PinnedShopItem[]>('food_agent_pinned_shops_v1', []),
+  )
+  const [isPinboardOpen, setIsPinboardOpen] = useState(false)
   const [rightPanelOpen, setRightPanelOpen] = useState(false)
   const [rightPanelTab, setRightPanelTab] = useState<RightPanelTab>('evidence')
   const [selectedProfile, setSelectedProfile] = useState<ResearchProfileViewV1 | null>(null)
@@ -395,6 +401,7 @@ export function UnifiedChatWorkbench() {
   } = useChat({
     threadId: currentSessionId,
     selectedModel,
+    pinnedShops,
     onSessionResolved: (newSid, firstQuery, runId, prevThreadId) => {
       setCurrentSessionId(newSid)
       if (runId) setActiveRunId(runId)
@@ -546,6 +553,8 @@ export function UnifiedChatWorkbench() {
               profiles: mapped.profiles,
               evidence: derived.evidence,
               controversies: derived.controversies,
+              spatialPlan:
+                t.spatialPlan ?? (idx === d.turns.length - 1 ? d.spatialPlan : undefined),
               isStreaming: false,
               createdAt: ts,
             })
@@ -585,6 +594,7 @@ export function UnifiedChatWorkbench() {
               profiles: mapped.profiles,
               evidence: derived.evidence,
               controversies: derived.controversies,
+              spatialPlan: d.spatialPlan,
               createdAt: Date.now(),
             },
           ])
@@ -626,7 +636,8 @@ export function UnifiedChatWorkbench() {
     const base: MentionItem[] = [
       { id: 'xhs_pc', label: '小红书', category: 'connector', subtitle: '真实食客笔记与评论' },
       { id: 'dianping', label: '大众点评', category: 'connector', subtitle: '门店事实档案与人均' },
-      { id: 'ctrip', label: '携程旅行', category: 'connector', subtitle: '异地差旅美食榜单' },
+      { id: 'ctrip', label: '携程旅行', category: 'connector', subtitle: '酒店车次与差旅协同' },
+      { id: 'geo', label: '高德地理', category: 'connector', subtitle: '路网轨迹、距离矩阵与营业时间窗' },
     ]
     for (const rec of recommendations) {
       if (rec?.title) {
@@ -660,6 +671,7 @@ export function UnifiedChatWorkbench() {
         return sid.includes(keyword) || plat.includes(keyword)
       })
 
+    const geoSvc = matchService('gd-mcp') || matchService('geo') || matchService('amap')
     const ctripSvc = matchService('ctrip') || matchService('xiecheng')
     const dpSvc = matchService('dianping')
     const xhsSvc = matchService('xhs')
@@ -670,6 +682,17 @@ export function UnifiedChatWorkbench() {
       xhsSvc?.account_health === 'challenge_required' || xhsSvc?.account_status === 'degraded'
 
     return [
+      {
+        key: 'geo' as const,
+        label: '高德',
+        fullName: '高德地理服务',
+        online: Boolean(geoSvc?.service_online ?? geoSvc?.is_active),
+        authed: Boolean(
+          geoSvc?.is_authenticated || geoSvc?.service_online || geoSvc?.is_active,
+        ),
+        challenge: false,
+        freeAuth: true,
+      },
       {
         key: 'ctrip' as const,
         label: '携程',
@@ -704,10 +727,10 @@ export function UnifiedChatWorkbench() {
 
   const connectorSummary = useMemo(() => {
     const authedNames = connectorStates.filter((c) => c.authed).map((c) => c.label)
-    const pendingAuth = connectorStates.find((c) => c.online && !c.authed)
-    if (authedNames.length === 3) {
+    const pendingAuth = connectorStates.find((c) => c.online && !c.authed && !c.freeAuth)
+    if (authedNames.length === connectorStates.length) {
       return {
-        label: '三源已连通 · 点评 / 小红书 / 携程',
+        label: '四源已连通 · 点评 / 小红书 / 携程 / 高德',
         tone: 'ok' as const,
         onClick: () => fetchConnectorHeartbeat(true),
       }
@@ -717,7 +740,9 @@ export function UnifiedChatWorkbench() {
         label: `已连通 ${authedNames.join('/')} ${pendingAuth ? `· ${pendingAuth.label}待授权` : ''}`,
         tone: pendingAuth ? ('wait' as const) : ('ok' as const),
         onClick: () => {
-          if (pendingAuth) setLoginModalPlatform(pendingAuth.key)
+          if (pendingAuth && pendingAuth.key !== 'geo') {
+            setLoginModalPlatform(pendingAuth.key)
+          }
         },
       }
     }
@@ -1128,6 +1153,85 @@ export function UnifiedChatWorkbench() {
     [compareList, showToast],
   )
 
+  const pinnedIds = useMemo(() => pinnedShops.map((p) => p.id), [pinnedShops])
+
+  const handleTogglePin = useCallback(
+    (
+      rec: ResearchRecommendationViewV1,
+      profile?: ResearchProfileViewV1 | null,
+      fallbackId?: string,
+    ) => {
+      const id = fallbackId || rec.recommendationId || rec.title
+      if (!id) return
+      const anyRec: any = rec
+      const anyProf: any = profile || anyRec?.shopProfile || anyRec?.shop_profile || {}
+      const attrs: any = anyProf?.attributes || {}
+      const exists = pinnedShops.some((p) => p.id === id)
+      if (exists) {
+        const next = pinnedShops.filter((p) => p.id !== id)
+        setPinnedShops(next)
+        storage.set('food_agent_pinned_shops_v1', next)
+        showToast(`已将「${rec.title}」移出行程备选篮`, 'info')
+        return
+      }
+      if (pinnedShops.length >= 10) {
+        showToast('行程备选篮最多保留 10 家候选门店', 'warning')
+        return
+      }
+      const lng =
+        typeof anyProf?.longitude === 'number'
+          ? anyProf.longitude
+          : typeof anyRec?.longitude === 'number'
+            ? anyRec.longitude
+            : undefined
+      const lat =
+        typeof anyProf?.latitude === 'number'
+          ? anyProf.latitude
+          : typeof anyRec?.latitude === 'number'
+            ? anyRec.latitude
+            : undefined
+      const item: PinnedShopItem = {
+        id,
+        name: rec.title,
+        address: profile?.address || anyProf?.address || anyRec?.address || undefined,
+        location: anyRec?.region || anyProf?.region || anyRec?.location || undefined,
+        city: anyProf?.city || anyRec?.city || undefined,
+        longitude: lng,
+        latitude: lat,
+        openingHours:
+          profile?.openingHours ||
+          anyProf?.opening_hours ||
+          attrs?.business_hours ||
+          undefined,
+        onlineQueueSupported: Boolean(
+          attrs?.online_queue_supported || anyProf?.online_queue_supported,
+        ),
+        queueStatus: attrs?.queue_status || anyProf?.queue_status || undefined,
+        rating:
+          typeof anyRec?.rating === 'number'
+            ? anyRec.rating
+            : typeof profile?.rating === 'number'
+              ? profile.rating
+              : undefined,
+        price: profile?.averagePrice
+          ? String(profile.averagePrice)
+          : anyRec?.price
+            ? String(anyRec.price)
+            : undefined,
+        mustTry: Array.isArray(profile?.recommendedDishes)
+          ? profile.recommendedDishes.filter((d): d is string => typeof d === 'string').slice(0, 4)
+          : undefined,
+        pros: Array.isArray(rec.highlights) ? rec.highlights.slice(0, 2) : undefined,
+        cons: Array.isArray(rec.warnings) ? rec.warnings.slice(0, 2) : undefined,
+      }
+      const next = [...pinnedShops, item]
+      setPinnedShops(next)
+      storage.set('food_agent_pinned_shops_v1', next)
+      showToast(`已将「${rec.title}」加入行程备选篮 (${next.length})`, 'success')
+    },
+    [pinnedShops, showToast],
+  )
+
   const suggestions = [
     '附近步行 15 分钟内还有口碑老店吗？',
     '核实第一家工作日晚高峰排队要多久？',
@@ -1225,7 +1329,9 @@ export function UnifiedChatWorkbench() {
                 key={conn.key}
                 type="button"
                 onClick={() => {
-                  if (!conn.freeAuth) setLoginModalPlatform(conn.key)
+                  if (!conn.freeAuth && conn.key !== 'geo') {
+                    setLoginModalPlatform(conn.key)
+                  }
                 }}
                 title={
                   conn.authed
@@ -1409,6 +1515,19 @@ export function UnifiedChatWorkbench() {
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setIsPinboardOpen(true)}
+                title="查看行程备选店铺篮，发起动态路线、营业打烊核验与朋友异地汇合规划"
+                className={`btn-reject inline-flex items-center gap-1 rounded-[7px] px-2.5 py-1 text-[11.5px] cursor-pointer ${
+                  pinnedShops.length > 0 ? 'border-[#2563EB]/45 text-[#2563EB] font-[530]' : ''
+                }`}
+              >
+                <Compass className="size-3.5 text-[#2563EB]" />
+                <span className="hidden sm:inline">行程备选</span>
+                <span className="font-mono text-[10.5px]">({pinnedShops.length})</span>
+              </button>
+
               {compareList.length > 0 && (
                 <button
                   type="button"
@@ -1464,6 +1583,7 @@ export function UnifiedChatWorkbench() {
             isRunning={isStreaming}
             mcpServiceNames={mcpServices.map((s) => s.name)}
             favorites={favorites}
+            pinnedIds={pinnedIds}
             suggestions={suggestions}
             onSendPrompt={(prompt) => handleSend(prompt)}
             onRetryTool={handleRetrySingleTool}
@@ -1481,6 +1601,7 @@ export function UnifiedChatWorkbench() {
               setIsProfileDrawerOpen(true)
             }}
             onAddToCompare={handleAddToCompare}
+            onTogglePin={handleTogglePin}
             onToggleFavorite={handleToggleFavorite}
             onFollowUpShop={(shopTitle) => {
               setAttachedContext({ type: 'shop', title: shopTitle })
@@ -1604,6 +1725,30 @@ export function UnifiedChatWorkbench() {
             setAttachedContext({ type: 'shop', title: r.name })
             setIsCompareModalOpen(false)
             composerRef.current?.focus()
+          }}
+        />
+
+        {/* 行程备选店铺篮与动态路线规划抽屉 */}
+        <PinboardDrawer
+          open={isPinboardOpen}
+          items={pinnedShops}
+          onClose={() => setIsPinboardOpen(false)}
+          onRemoveItem={(id) => {
+            const next = pinnedShops.filter((p) => p.id !== id)
+            setPinnedShops(next)
+            storage.set('food_agent_pinned_shops_v1', next)
+          }}
+          onClearAll={() => {
+            setPinnedShops([])
+            storage.remove('food_agent_pinned_shops_v1')
+            showToast('已清空行程备选篮', 'info')
+          }}
+          onPrefillComposer={(promptTemplate) => {
+            composerRef.current?.setText(promptTemplate)
+            setTimeout(() => composerRef.current?.focus(), 60)
+          }}
+          onSendDirect={(prompt) => {
+            handleSend(prompt)
           }}
         />
 

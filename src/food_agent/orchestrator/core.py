@@ -31,6 +31,11 @@ from food_agent.observability.metrics import (
 )
 from food_agent.research.adaptive.food_workflow import AdaptiveFoodResearchWorkflow
 from food_agent.research.session_corpus import append_execution_to_session_corpus
+from food_agent.research.spatial_projection import (
+    enrich_spatial_plan_timeline_from_summary,
+    format_spatial_facts_for_synthesis,
+    has_spatial_or_itinerary_cues,
+)
 from food_agent.schemas import ConversationContext, XHSFoodResponse
 
 if TYPE_CHECKING:
@@ -370,6 +375,10 @@ class XHSFoodOrchestrator:
         ):
             return "chat"
 
+        # Spatial / route / time-window / friend-rendezvous / pinboard turns always enter Agentic loop
+        if has_spatial_or_itinerary_cues(clean_text, getattr(self._context, "pinned_shops", None)):
+            return "research"
+
         # Cross-session personal recall / favorites / long-term preference cues
         # must enter research mode so `user.memory_search` can retrieve historical records.
         if _MEMORY_RECALL_CUES_RE.search(clean_text):
@@ -651,53 +660,74 @@ class XHSFoodOrchestrator:
                 return
 
             emitter.init_steps(user_input)
-            live_stage = 1
+            started_steps: set[str] = {"step1"}
+            completed_steps: set[str] = set()
+            active_step = "step1"
+            default_done_labels: dict[str, str] = {
+                "step1": "已完成用户意图理解与自主路径规划",
+                "step_corpus": "已从会话记忆提取目标门店与空间聚集区",
+                "step2": "已完成小红书笔记与食客评论采集",
+                "step3": "已完成候选实体与需求完备度评估",
+                "step_ctrip": "已完成携程区域酒店筛选与住客评价核验",
+                "step_geo": "已完成高德路网通勤距离与耗时实测",
+                "step5": "已完成大众点评门店档案核验",
+            }
+
+            async def _activate_step(next_id: str, start_label: str) -> None:
+                nonlocal active_step
+                if active_step and active_step != next_id and active_step not in completed_steps:
+                    completed_steps.add(active_step)
+                    await emitter.step_done(
+                        active_step,
+                        default_done_labels.get(active_step, "阶段执行完成"),
+                    )
+                if next_id not in started_steps:
+                    started_steps.add(next_id)
+                    await emitter.step_start(next_id, start_label)
+                elif next_id in completed_steps:
+                    completed_steps.discard(next_id)
+                    await emitter.step_start(next_id, start_label)
+                active_step = next_id
 
             async def progress_sink(payload: Mapping[str, Any]) -> None:
-                nonlocal live_stage
+                nonlocal active_step
                 kind = str(payload.get("kind", "progress"))
                 if kind == "workflow_stage":
                     stage = str(payload.get("stage") or "")
-                    if stage in {"intent_planned", "xhs_collecting"} and live_stage < 2:
-                        live_stage = 2
-                        await emitter.step_done("step1", "意图与检索工具规划完成")
-                        await emitter.step_start("step2", "执行证据检索（会话记忆复用 / 小红书评论采集）...")
-                    elif stage == "evidence_analyzing" and live_stage < 3:
-                        if live_stage < 2:
-                            await emitter.step_done("step1", "意图与检索工具规划完成")
-                        live_stage = 3
-                        await emitter.step_done("step2", "已完成评论与会话证据检索")
-                        await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
-                    elif stage == "dianping_enriching" and live_stage < 5:
-                        if live_stage < 2:
-                            await emitter.step_done("step1", "意图与检索工具规划完成")
-                        if live_stage < 3:
-                            await emitter.step_done("step2", "已完成评论与会话证据检索")
-                        live_stage = 5
-                        await emitter.step_done("step3", "已完成候选店铺线索提取")
-                        await emitter.step_done("step4", "已完成初步证据登记与合并")
-                        await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+                    if stage == "intent_planned" and "step1" not in completed_steps:
+                        completed_steps.add("step1")
+                        await emitter.step_done("step1", "已完成用户意图理解与自主工具编排")
+                    elif stage == "corpus_searching":
+                        await _activate_step("step_corpus", "检索会话记忆筛选餐饮候选与聚集街区...")
+                    elif stage == "xhs_collecting":
+                        await _activate_step("step2", "采集小红书真实笔记与食客评论...")
+                    elif stage == "ctrip_searching":
+                        await _activate_step("step_ctrip", "检索携程区域酒店价格、年份与真实住客评价...")
+                    elif stage == "geo_routing":
+                        await _activate_step("step_geo", "调用高德路网测算酒店与目标餐饮店通勤耗时...")
+                    elif stage == "evidence_analyzing":
+                        if "step2" in started_steps and "step_ctrip" not in started_steps and "step_geo" not in started_steps:
+                            await _activate_step("step3", "从评论争议与共识中提取候选店铺...")
+                    elif stage == "dianping_enriching":
+                        await _activate_step("step5", "补充大众点评门店结构化资料...")
                     return
                 if kind == "tool_item":
                     item_step = str(payload.get("step") or "")
-                    if item_step == "step2" and live_stage < 2:
-                        live_stage = 2
-                        await emitter.step_done("step1", "意图与检索工具规划完成")
-                        await emitter.step_start("step2", "执行证据检索（会话记忆复用 / 小红书评论采集）...")
-                    elif item_step == "step5" and live_stage < 5:
-                        if live_stage < 2:
-                            await emitter.step_done("step1", "意图与检索工具规划完成")
-                        if live_stage < 3:
-                            await emitter.step_done("step2", "已完成评论与会话证据检索")
-                        live_stage = 5
-                        await emitter.step_done("step3", "已完成候选店铺线索提取")
-                        await emitter.step_done("step4", "已完成初步证据登记与合并")
-                        await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+                    if item_step == "step_corpus" and "step_corpus" not in started_steps:
+                        await _activate_step("step_corpus", "检索会话记忆筛选餐饮候选与聚集街区...")
+                    elif item_step == "step2" and "step2" not in started_steps:
+                        await _activate_step("step2", "采集小红书真实笔记与食客评论...")
+                    elif item_step == "step_ctrip" and "step_ctrip" not in started_steps:
+                        await _activate_step("step_ctrip", "检索携程区域酒店价格、年份与真实住客评价...")
+                    elif item_step == "step_geo" and "step_geo" not in started_steps:
+                        await _activate_step("step_geo", "调用高德路网测算酒店与目标餐饮店通勤耗时...")
+                    elif item_step == "step5" and "step5" not in started_steps:
+                        await _activate_step("step5", "补充大众点评门店结构化资料...")
                     await emitter.emit_progress("tool_item", dict(payload))
                     return
                 await emitter.emit_progress(kind, dict(payload))
 
-            await emitter.step_start("step1", "结合完整会话理解意图并规划工具...")
+            await emitter.step_start("step1", "理解多轮诉求并自主规划工具路径...")
             execution = await self._workflow.execute(
                 user_input,
                 self._context,
@@ -722,7 +752,13 @@ class XHSFoodOrchestrator:
                 if str(getattr(g, "operation", "") or "").lower() == "planner"
                 and str(getattr(g, "code", "") or "").lower() != "plan_action_limit"
             ]
-            if planner_gaps and not run.notes and not response.recommendations and not run.profiles:
+            if (
+                planner_gaps
+                and not run.notes
+                and not response.recommendations
+                and not run.profiles
+                and response.spatial_plan is None
+            ):
                 raw_reason = str(getattr(planner_gaps[0], "message", "") or "模型规划输出解析失败")
                 planner_error_msg = (
                     "研究规划模型输出被截断或格式异常，请检查模型最大输出 Token 配置后重试"
@@ -745,108 +781,194 @@ class XHSFoodOrchestrator:
                 self._record_response(response)
                 return
 
-            if execution.intent is not None:
-                await emitter.step_done("step1", "意图解析完成", {"intent": execution.intent.to_dict()})
-            elif live_stage < 2:
-                await emitter.step_done("step1", "意图解析完成")
+            if execution.intent is not None and "step1" not in completed_steps:
+                completed_steps.add("step1")
+                await emitter.step_done("step1", "已完成用户意图理解与自主工具规划", {"intent": execution.intent.to_dict()})
+            elif "step1" not in completed_steps:
+                completed_steps.add("step1")
+                await emitter.step_done("step1", "已完成用户意图理解与自主工具规划")
+
             rmeta = response.research_metadata if isinstance(response.research_metadata, dict) else {}
             corpus_reused = bool(rmeta.get("corpusReused"))
             ext_xhs_crawled = bool(rmeta.get("externalXhsCrawled"))
+            shared_xhs_reused = bool(rmeta.get("sharedXhsPoolReused"))
+            geo_direct_hits = int(rmeta.get("geoDirectHits") or 0)
+            sp_dict = response.spatial_plan if isinstance(getattr(response, "spatial_plan", None), dict) else None
+            hotel_cands = sp_dict.get("hotelCandidates") if isinstance(sp_dict, dict) else None
+            has_cross_domain_plan = bool(
+                sp_dict is not None or "step_ctrip" in started_steps or "step_geo" in started_steps
+            )
+
             if ext_xhs_crawled and run.notes:
                 record_runtime_metric_event(
                     {"kind": "xhs_notes_local", "phase": "search", "count": len(run.notes)}
                 )
-            if live_stage < 2:
-                await emitter.step_start("step2", "执行证据检索...")
-            if corpus_reused and ext_xhs_crawled:
-                comment_count = sum(len(note.comments) for note in (run.notes or ()))
+
+            if "step_corpus" in started_steps or (corpus_reused and has_cross_domain_plan):
+                if "step_corpus" not in started_steps:
+                    started_steps.add("step_corpus")
+                    await emitter.step_start("step_corpus", "检索会话记忆筛选餐饮候选与聚集街区...")
+                completed_steps.add("step_corpus")
                 await emitter.step_done(
-                    "step2",
-                    f"已融合会话记忆复用与实时增量补采（共关联 {comment_count} 条评论线索）",
+                    "step_corpus",
+                    f"已从会话记忆筛出 {len(response.recommendations)} 家契合餐饮门店并提取空间聚集区",
                 )
-            elif corpus_reused:
-                comment_count = sum(len(note.comments) for note in (run.notes or ()))
+
+            if "step_ctrip" in started_steps or hotel_cands:
+                if "step_ctrip" not in started_steps:
+                    started_steps.add("step_ctrip")
+                    await emitter.step_start("step_ctrip", "检索携程区域酒店价格、年份与真实住客评价...")
+                completed_steps.add("step_ctrip")
+                h_cnt = len(hotel_cands) if isinstance(hotel_cands, list) else 0
                 await emitter.step_done(
-                    "step2",
-                    f"已从会话记忆库直接复用 {comment_count or len(response.recommendations)} 条契合评论与门店线索",
+                    "step_ctrip",
+                    f"已筛选 {h_cnt} 家携程候选酒店（含实时房价、开业/装修年份与住客优缺点评价）"
+                    if h_cnt > 0
+                    else "已完成携程出行与酒店信息核验",
                 )
-            elif run.notes:
-                comment_count = sum(len(note.comments) for note in run.notes)
-                if comment_count > 0:
-                    await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记、{comment_count} 条评论")
-                else:
-                    await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记")
-            elif response.recommendations or run.profiles:
-                await emitter.step_done("step2", "已完成跨平台候选检索")
-            else:
-                xhs_gaps = [
-                    g
-                    for g in (run.gaps or ())
-                    if any(
-                        kw in f"{getattr(g, 'source', '')} {getattr(g, 'operation', '')}".lower()
-                        for kw in ("xhs", "notes.", "comments.")
+
+            if "step_geo" in started_steps or (sp_dict and (sp_dict.get("routes") or sp_dict.get("matrixCells"))):
+                if "step_geo" not in started_steps:
+                    started_steps.add("step_geo")
+                    await emitter.step_start("step_geo", "调用高德路网测算距离与通勤耗时...")
+                completed_steps.add("step_geo")
+                rt_cnt = len(sp_dict.get("routes") or ()) if sp_dict else 0
+                mx_cnt = len(sp_dict.get("matrixCells") or ()) if sp_dict else 0
+                direct_txt = f"（本地直出 {geo_direct_hits} 项）" if geo_direct_hits > 0 else ""
+                await emitter.step_done(
+                    "step_geo",
+                    f"已完成 {mx_cnt or rt_cnt} 组路网通勤测算与 {rt_cnt} 条路线轨迹规划{direct_txt}",
+                )
+
+            # Standard food-discovery steps run when external/shared XHS ran OR when no cross-domain steps ran
+            run_food_pipeline_steps = bool(
+                ext_xhs_crawled
+                or shared_xhs_reused
+                or "step2" in started_steps
+                or not has_cross_domain_plan
+            )
+            if run_food_pipeline_steps:
+                if "step2" not in started_steps:
+                    started_steps.add("step2")
+                    await emitter.step_start("step2", "执行证据检索...")
+                if corpus_reused and ext_xhs_crawled:
+                    comment_count = sum(len(note.comments) for note in (run.notes or ()))
+                    await emitter.step_done(
+                        "step2",
+                        f"已融合会话记忆复用与实时增量补采（共关联 {comment_count} 条评论线索）",
                     )
-                ]
-                if xhs_gaps and getattr(xhs_gaps[0], "message", None):
-                    await emitter.step_error("step2", f"小红书检索异常: {xhs_gaps[0].message}")
+                elif corpus_reused:
+                    comment_count = sum(len(note.comments) for note in (run.notes or ()))
+                    await emitter.step_done(
+                        "step2",
+                        f"已从会话记忆库直接复用 {comment_count or len(response.recommendations)} 条契合评论与门店线索",
+                    )
+                elif shared_xhs_reused and not ext_xhs_crawled and run.notes:
+                    comment_count = sum(len(note.comments) for note in run.notes)
+                    await emitter.step_done(
+                        "step2",
+                        f"已复用同城公共原始语料池（{len(run.notes)} 篇笔记、{comment_count} 条评论，零重复爬取）",
+                    )
+                elif shared_xhs_reused and ext_xhs_crawled and run.notes:
+                    comment_count = sum(len(note.comments) for note in run.notes)
+                    await emitter.step_done(
+                        "step2",
+                        f"已复用同城公共语料池并融合增量补采（共关联 {comment_count} 条评论）",
+                    )
+                elif run.notes:
+                    comment_count = sum(len(note.comments) for note in run.notes)
+                    if comment_count > 0:
+                        await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记、{comment_count} 条评论")
+                    else:
+                        await emitter.step_done("step2", f"获得 {len(run.notes)} 篇笔记")
+                elif response.recommendations or run.profiles:
+                    await emitter.step_done("step2", "已完成跨平台候选检索")
                 else:
-                    await emitter.step_error("step2", "未获得可分析的笔记或评论证据")
-            if live_stage < 3:
-                await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
-            await emitter.step_done("step3", f"识别到 {len(response.recommendations)} 家候选店铺")
-            if live_stage < 5:
-                await emitter.step_start("step4", "登记评论证据并合并候选...")
-            if run.evidence_refs:
-                await emitter.step_done("step4", f"已登记 {len(run.evidence_refs)} 条证据并合并候选")
-            else:
-                await emitter.step_done("step4", "已完成候选证据登记与合并")
-            if live_stage < 5:
-                await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
-            if run.profiles:
-                await emitter.step_done("step5", f"已补充 {len(run.profiles)} 家门店大众点评实拍、价格与评分档案")
-            else:
-                dp_gaps = [
-                    g
-                    for g in (run.gaps or ())
-                    if "dianping" in str(g.source or "").lower()
-                    or "dianping" in str(g.operation or "").lower()
-                    or "dianping" in str(g.code or "").lower()
-                ]
-                has_challenge = any(
-                    any(
-                        kw in f"{g.code or ''} {g.message or ''}".lower()
-                        for kw in (
-                            "verify",
-                            "captcha",
-                            "slider",
-                            "challenge",
-                            "auth",
-                            "验证",
-                            "滑块",
-                            "扫码",
-                            "登录",
-                            "risk",
+                    xhs_gaps = [
+                        g
+                        for g in (run.gaps or ())
+                        if any(
+                            kw in f"{getattr(g, 'source', '')} {getattr(g, 'operation', '')}".lower()
+                            for kw in ("xhs", "notes.", "comments.")
                         )
-                    )
-                    for g in dp_gaps
-                )
-                if has_challenge:
-                    note_platform_challenge("dianping")
-                if has_challenge and response.recommendations:
-                    await emitter.step_error(
-                        "step5",
-                        "大众点评需完成扫码或安全验证，暂未能补充门店图片、人均价格、评分与详细地址（请点击左下角「点评」验证后重试）",
-                    )
-                elif dp_gaps and response.recommendations:
-                    await emitter.step_error(
-                        "step5",
-                        "大众点评门店详情暂未连通，当前仅展示从小红书评论中筛选的候选店名与口碑",
-                    )
-                elif not response.recommendations and not run.notes:
-                    await emitter.step_done("step5", "无候选店铺需补充结构化资料")
+                    ]
+                    if xhs_gaps and getattr(xhs_gaps[0], "message", None):
+                        await emitter.step_error("step2", f"小红书检索异常: {xhs_gaps[0].message}")
+                    else:
+                        await emitter.step_error("step2", "未获得可分析的笔记或评论证据")
+                if "step3" not in started_steps:
+                    started_steps.add("step3")
+                    await emitter.step_start("step3", "从评论争议与共识中提取店铺线索...")
+                await emitter.step_done("step3", f"识别到 {len(response.recommendations)} 家候选店铺")
+                if "step4" not in started_steps:
+                    started_steps.add("step4")
+                    await emitter.step_start("step4", "登记评论证据并合并候选...")
+                if run.evidence_refs:
+                    await emitter.step_done("step4", f"已登记 {len(run.evidence_refs)} 条证据并合并候选")
                 else:
-                    await emitter.step_done("step5", "已完成候选店铺资料核对")
-            await emitter.step_start("step6", "生成研究结果...")
+                    await emitter.step_done("step4", "已完成候选证据登记与合并")
+                if "step5" not in started_steps:
+                    started_steps.add("step5")
+                    await emitter.step_start("step5", "用大众点评补充店铺结构化资料...")
+                if run.profiles:
+                    await emitter.step_done("step5", f"已补充 {len(run.profiles)} 家门店大众点评实拍、价格与评分档案")
+                else:
+                    dp_gaps = [
+                        g
+                        for g in (run.gaps or ())
+                        if "dianping" in str(g.source or "").lower()
+                        or "dianping" in str(g.operation or "").lower()
+                        or "dianping" in str(g.code or "").lower()
+                    ]
+                    has_challenge = any(
+                        any(
+                            kw in f"{g.code or ''} {g.message or ''}".lower()
+                            for kw in (
+                                "verify",
+                                "captcha",
+                                "slider",
+                                "challenge",
+                                "auth",
+                                "验证",
+                                "滑块",
+                                "扫码",
+                                "登录",
+                                "risk",
+                            )
+                        )
+                        for g in dp_gaps
+                    )
+                    if has_challenge:
+                        note_platform_challenge("dianping")
+                    if has_challenge and response.recommendations:
+                        await emitter.step_error(
+                            "step5",
+                            "大众点评需完成扫码或安全验证，暂未能补充门店图片、人均价格、评分与详细地址（请点击左下角「点评」验证后重试）",
+                        )
+                    elif dp_gaps and response.recommendations:
+                        await emitter.step_error(
+                            "step5",
+                            "大众点评门店详情暂未连通，当前仅展示从小红书评论中筛选的候选店名与口碑",
+                        )
+                    elif not response.recommendations and not run.notes:
+                        await emitter.step_done("step5", "无候选店铺需补充结构化资料")
+                    else:
+                        await emitter.step_done("step5", "已完成候选店铺资料核对")
+            elif "step5" in started_steps and "step5" not in completed_steps:
+                completed_steps.add("step5")
+                await emitter.step_done(
+                    "step5",
+                    f"已关联 {len(run.profiles)} 家本地核验门店档案" if run.profiles else "已复用会话门店位置档案",
+                )
+
+            synth_step_label = (
+                "综合生成酒店选址、口碑与餐饮通勤方案..."
+                if hotel_cands
+                else "综合生成动态路网行程与汇合方案..."
+                if sp_dict
+                else "生成研究结果..."
+            )
+            await emitter.step_start("step6", synth_step_label)
             for recommendation in response.recommendations:
                 await emitter.emit_restaurant(recommendation.to_dict())
                 await asyncio.sleep(0.02)
@@ -892,8 +1014,107 @@ class XHSFoodOrchestrator:
             streamed_summary = ""
             emitted_partial = False
             final_summary = _normalize_markdown_summary(response.summary)
+            spatial_plan_data = (
+                response.spatial_plan
+                if isinstance(getattr(response, "spatial_plan", None), dict)
+                else None
+            )
 
-            if response.recommendations and response.status != "error":
+            if spatial_plan_data is not None and response.status != "error":
+                spatial_facts_txt = format_spatial_facts_for_synthesis(spatial_plan_data)
+                fallback_spatial_md = _normalize_markdown_summary(
+                    "已完成实时路网测算与时间窗推演，为您生成动态行程与用餐建议：\n\n"
+                    + (spatial_facts_txt or response.summary or "请查看下方交互式路线地图与时间轴详情。")
+                )
+                try:
+                    from langchain_core.messages import HumanMessage, SystemMessage
+
+                    active_synth_llm = self._llm_service
+                    if active_synth_llm is None or not hasattr(active_synth_llm, "astream"):
+                        active_synth_llm = (
+                            create_conversational_llm(prefer_dynamic_config=True)
+                            if self._llm_service is None
+                            else None
+                        )
+                    if active_synth_llm is not None and hasattr(active_synth_llm, "astream"):
+                        shop_lines_sp: list[str] = []
+                        for idx_r, rec in enumerate(response.recommendations[:6], start=1):
+                            sp_obj = rec.shop_profile if isinstance(rec.shop_profile, dict) else {}
+                            hours_txt = sp_obj.get("opening_hours") or ""
+                            bits = [f"{idx_r}. **{_clean_inline_social_text(rec.name) or rec.name}**"]
+                            if isinstance(rec.rating, (int, float)) and 1.2 < float(rec.rating) <= 5.0:
+                                bits.append(f"★ {round(float(rec.rating), 1)}")
+                            if rec.average_price:
+                                bits.append(f"人均 ¥{str(rec.average_price).lstrip('¥￥').rstrip('/人')}")
+                            if rec.location or sp_obj.get("address"):
+                                bits.append(f"位置：{_clean_inline_social_text(sp_obj.get('address') or rec.location)}")
+                            if hours_txt:
+                                bits.append(f"营业时间：{hours_txt}")
+                            if rec.pros:
+                                clean_pros = [_clean_inline_social_text(p) for p in rec.pros[:2] if _clean_inline_social_text(p)]
+                                if clean_pros:
+                                    bits.append(f"口碑：{'；'.join(clean_pros)}")
+                            shop_lines_sp.append("｜".join(bits))
+
+                        sp_human_parts = [
+                            f"用户当前诉求：{user_input}",
+                            f"近期对话上下文：\n{self._context.get_history_for_llm(max_turns=4) or '无'}",
+                            f"实测空间路网与时间窗证据：\n{spatial_facts_txt}",
+                        ]
+                        if shop_lines_sp:
+                            sp_human_parts.append("关联候选/备选门店档案：\n" + "\n".join(shop_lines_sp))
+
+                        has_hotels_in_plan = bool(spatial_plan_data.get("hotelCandidates"))
+                        sp_sys_prompt = (
+                            (
+                                "你是专业的美食与住宿空间选址及行程协同顾问。请严格依据给定的『目标餐饮门店分布』、"
+                                "『携程真实候选酒店（含实时房价、开业/装修年份、连锁品牌、床型、真实住客好评与避坑评价）』及『高德实测路网通勤距离耗时』，"
+                                "用清晰易读、结论鲜明的中文 Markdown 直接满足用户的选酒店与就餐协同需求（控制在 320～650 字）：\n"
+                                "1. **美食聚集区与选址结论**：首段点明符合用户饮食诉求（如早茶/小吃/中餐）的候选餐厅主要聚集在哪个区/哪片街区（如海陵区老街/凤城河周边），并直接给出首选酒店结论；\n"
+                                "2. **优选酒店对比与真实评价（核心）**：按优先级列出 2～3 家最契合条件的酒店候选，每家清晰标注：**实时人民币房价（明确说明是否在预算内，或仅略超预算几元的升级备选）**、**开业/装修年份（2024+）**、**连锁品牌（如华住会·汉庭/全季、如家·neo）**、**可选床型（大床/双床）**，并务必结合携程住客评价客观说明**口碑优势**与**真实槽点/避坑提醒（如隔音、新装修通风、面积等）**；\n"
+                                "3. **实测通勤与顺路就餐建议**：引用高德实测的酒店到各目标早茶/小吃/中餐门店的公里数与打车/骑行/步行分钟数，简明给出入住后顺路打卡的动线建议；\n"
+                                "4. 严格基于工具实测数据，绝不编造虚构酒店、价格、年份或距离，不输出生硬套话或 JSON。"
+                            )
+                            if has_hotels_in_plan
+                            else (
+                                "你是专业的动态美食行程与多方汇合规划顾问。请严格依据给定的实测路网距离、耗时、基准时钟、门店营业时间与排队信息，"
+                                "用清晰美观的中文 Markdown 直接回应用户的具体场景诉求（控制在 200～420 字）：\n"
+                                "1. **核心结论先行**：第一段直接给出明确可执行的行动结论（例如最优门店选择、具体几点从哪出发、是否赶得上营业/截单时间、或者你与朋友各自几点出发最稳妥，关键时间与数字用 `**加粗**`）；\n"
+                                "2. **分步时间线 / 出发协同方案**：空一行后用无序列表 `- **HH:MM · 节点动作**：路程耗时、交通方式/预估打车费、酒店休整或线上提前取号建议` 清晰列出关键时间节点；\n"
+                                "3. **风险预警与弹性备选（按需）**：若实测发现某家心仪餐厅因行程耽搁会遭遇打烊/收厨截单风险，或需要排队等位，请用引用块 `> **行程弹性提醒**：...` 明确指出冲突原因并给出替代门店或调整方案；\n"
+                                "4. 严格忠实于实测路网与营业数据，绝不编造未测算的距离或时间，不要输出生硬套话或 JSON。"
+                            )
+                        )
+                        sp_synth_messages = [
+                            SystemMessage(content=sp_sys_prompt),
+                            HumanMessage(content="\n\n".join(sp_human_parts)),
+                        ]
+                        sp_chunks: list[str] = []
+
+                        async def _consume_sp_synth() -> None:
+                            nonlocal emitted_partial
+                            async for token in active_synth_llm.astream(sp_synth_messages):
+                                if token:
+                                    tok_str = str(token)
+                                    sp_chunks.append(tok_str)
+                                    emitted_partial = True
+                                    await emitter.emit_chunk(tok_str)
+
+                        await asyncio.wait_for(_consume_sp_synth(), timeout=45.0)
+                        streamed_summary = "".join(sp_chunks).strip()
+                except Exception as sp_exc:
+                    logger.warning("Spatial itinerary synthesis fallback triggered: %s", sp_exc)
+
+                if _is_complete_markdown_summary(streamed_summary):
+                    final_summary = _normalize_markdown_summary(streamed_summary)
+                else:
+                    final_summary = fallback_spatial_md
+                    if not emitted_partial and final_summary:
+                        for i in range(0, len(final_summary), 10):
+                            await emitter.emit_chunk(final_summary[i : i + 10])
+                            await asyncio.sleep(0.01)
+                enrich_spatial_plan_timeline_from_summary(spatial_plan_data, final_summary)
+            elif response.recommendations and response.status != "error":
                 fallback_markdown = _build_markdown_research_summary(
                     recommendations=list(response.recommendations),
                     note_cnt=note_cnt,
@@ -920,6 +1141,8 @@ class XHSFoodOrchestrator:
                             if (corpus_reused and ext_xhs_crawled)
                             else "Agent 自主判定前序会话记忆语料充足，零爬虫开销直接从历史评论库二次精排复用"
                             if corpus_reused
+                            else f"直接复用同城跨用户公共原始语料池（{note_cnt} 篇笔记、{comm_cnt} 条食客评论，零重复爬取）并按个人偏好独立筛选"
+                            if (shared_xhs_reused and not ext_xhs_crawled)
                             else f"小红书实时采集 {note_cnt} 篇笔记、{comm_cnt} 条真实食客评论"
                         )
                         shop_lines: list[str] = []
@@ -1039,6 +1262,8 @@ class XHSFoodOrchestrator:
                 emit_kwargs["evidence"] = ev_items
             if "controversies" in emit_params:
                 emit_kwargs["controversies"] = ctr_items
+            if "spatial_plan" in emit_params and spatial_plan_data is not None:
+                emit_kwargs["spatial_plan"] = spatial_plan_data
             await emitter.emit_result(
                 response.summary,
                 len(response.recommendations),

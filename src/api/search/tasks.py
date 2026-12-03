@@ -11,12 +11,18 @@ from loguru import logger
 
 from food_agent.contracts import (
     AgentToolExecutionContext,
+    ClientCapabilityDescriptor,
     ContextMessage,
+    EdgeTurnContext,
+    EphemeralOriginMeta,
     RecommendationSnapshot,
     ResearchContextSnapshot,
     StableResultMapperPort,
+    bind_edge_turn_context,
     bind_requested_llm_model,
     extract_structured_evidence_and_controversies,
+    get_edge_mcp_runtime,
+    get_edge_turn_context,
     get_search_session_runtime,
     get_session_corpus_runtime,
 )
@@ -102,6 +108,8 @@ async def run_stream_search(
         effective_subject = subject_ref or existing_state.get("subject_ref") or None
         if orch_ctx is not None and effective_subject:
             orch_ctx.subject_key = str(effective_subject)
+        if orch_ctx is not None and isinstance(existing_state.get("pinned_shops"), list):
+            orch_ctx.pinned_shops = deepcopy(existing_state["pinned_shops"])
 
         manager = await get_session_manager()
         history = await manager.get_context(session_id)
@@ -167,20 +175,72 @@ async def run_stream_search(
                 merge=True,
             )
 
+        # Build local EdgeTurnContext if not already bound by Temporal Worker (covers refine & non-reliable turns)
+        local_edge_ctx: EdgeTurnContext | None = None
+        if get_edge_turn_context() is None and isinstance(existing_state, Mapping):
+            raw_edge_meta = existing_state.get("edge_turn_context")
+            if isinstance(raw_edge_meta, Mapping):
+                with suppress(Exception):
+                    raw_caps = raw_edge_meta.get("client_capabilities") or []
+                    parsed_caps = tuple(
+                        ClientCapabilityDescriptor.model_validate(c)
+                        for c in raw_caps
+                        if isinstance(c, Mapping)
+                    )
+                    raw_om = raw_edge_meta.get("ephemeral_origin")
+                    origin_meta = (
+                        EphemeralOriginMeta.model_validate(raw_om)
+                        if isinstance(raw_om, Mapping)
+                        else None
+                    )
+                    local_edge_ctx = EdgeTurnContext(
+                        task_id=str(raw_edge_meta.get("task_id") or session_id),
+                        turn_id=str(raw_edge_meta.get("turn_id") or existing_state.get("turn_id") or "1"),
+                        session_id=session_id,
+                        executor_device_id=str(raw_edge_meta.get("executor_device_id") or "").strip() or None,
+                        client_capabilities=parsed_caps,
+                        ephemeral_origin_meta=origin_meta,
+                        ephemeral_origin_unavailable_reason=(
+                            str(raw_edge_meta.get("ephemeral_origin_unavailable") or "").strip() or None
+                        ),
+                    )
+
         stream = orchestrator.search_stream
-        if effective_model:
-            with bind_requested_llm_model(effective_model):
+
+        async def _invoke_stream() -> None:
+            if effective_model:
+                with bind_requested_llm_model(effective_model):
+                    if "tool_context" in inspect.signature(stream).parameters:
+                        await stream(query, emitter, tool_context=tool_context)
+                    else:  # narrow adapter for injected test/worker facades
+                        await stream(query, emitter)
+            else:
                 if "tool_context" in inspect.signature(stream).parameters:
                     await stream(query, emitter, tool_context=tool_context)
                 else:  # narrow adapter for injected test/worker facades
                     await stream(query, emitter)
-        else:
-            if "tool_context" in inspect.signature(stream).parameters:
-                await stream(query, emitter, tool_context=tool_context)
-            else:  # narrow adapter for injected test/worker facades
-                await stream(query, emitter)
 
-        await update_state(session_id, status="completed")
+        if local_edge_ctx is not None:
+            try:
+                with bind_edge_turn_context(local_edge_ctx):
+                    await _invoke_stream()
+            finally:
+                if local_edge_ctx.ephemeral_origin_meta is not None:
+                    edge_rt = get_edge_mcp_runtime()
+                    if edge_rt is not None:
+                        with suppress(Exception):
+                            await edge_rt.release_ephemeral_origin(
+                                task_id=local_edge_ctx.task_id,
+                                turn_id=local_edge_ctx.turn_id,
+                                holder_url=local_edge_ctx.ephemeral_origin_meta.holderUrl,
+                            )
+        else:
+            await _invoke_stream()
+
+        state_updates: dict[str, Any] = {"status": "completed"}
+        if orch_ctx is not None and getattr(orch_ctx, "last_spatial_plan", None) is not None:
+            state_updates["spatial_plan"] = deepcopy(orch_ctx.last_spatial_plan)
+        await update_state(session_id, **state_updates)
         if result_mapper is None:
             await _persist_results(session_id, query, orchestrator, manager)
         else:

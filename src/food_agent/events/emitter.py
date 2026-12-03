@@ -171,6 +171,7 @@ class SearchEventEmitter:
         *,
         evidence: list[dict[str, Any]] | None = None,
         controversies: list[dict[str, Any]] | None = None,
+        spatial_plan: dict[str, Any] | None = None,
     ) -> None:
         data: dict[str, Any] = {
             "summary": summary,
@@ -185,6 +186,8 @@ class SearchEventEmitter:
             data["evidence"] = evidence
         if controversies is not None:
             data["controversies"] = controversies
+        if spatial_plan is not None:
+            data["spatialPlan"] = spatial_plan
         await self.emit(
             SearchEvent(
                 type=SearchEventType.RESULT,

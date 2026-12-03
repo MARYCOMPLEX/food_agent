@@ -38,7 +38,10 @@ _LOGS_DIR.mkdir(exist_ok=True)
 
 
 def _configure_logging() -> None:
+    from food_agent.services.edge_mcp.ephemeral_origin import redact_loguru_record
+
     logger.remove()
+    logger.configure(patcher=redact_loguru_record)
     logger.add(
         sys.stderr,
         level=settings.log_level,
@@ -48,6 +51,7 @@ def _configure_logging() -> None:
             "<level>{message}</level>"
         ),
         colorize=True,
+        diagnose=False,
     )
     logger.add(
         str(_LOGS_DIR / "xhs_food_{time:YYYY-MM-DD}.log"),
@@ -58,6 +62,7 @@ def _configure_logging() -> None:
         rotation="00:00",
         retention="7 days",
         encoding="utf-8",
+        diagnose=False,
     )
 
     class _InterceptHandler(logging.Handler):
@@ -91,6 +96,8 @@ limiter = Limiter(key_func=get_remote_address)
 # Routers (post-logging so module-level loguru calls are formatted)
 # ---------------------------------------------------------------------------
 
+from api.devices import internal_router as internal_edge_router  # noqa: E402
+from api.devices import router as devices_router  # noqa: E402
 from api.favorites import router as favorites_router  # noqa: E402
 from api.help import router as help_router  # noqa: E402
 from api.history import router as history_router  # noqa: E402
@@ -236,13 +243,20 @@ async def lifespan(application: FastAPI):
             return None
         all_channels = set()
         all_caps = set()
+        excluded_prefixes = ("ctrip_login_", "ctrip_list_", "ctrip_resolve_", "account.")
         for cfg in reg.configs:
             for ch in cfg.channels:
                 all_channels.add(ch)
                 try:
                     for tool in reg.tools_for(ch):
-                        if tool.capability and tool.side_effect == RemoteSideEffect.READ_ONLY:
-                            all_caps.add(tool.capability)
+                        cap = tool.capability or ""
+                        if (
+                            cap
+                            and tool.side_effect == RemoteSideEffect.READ_ONLY
+                            and not cap.startswith(excluded_prefixes)
+                            and not cap.endswith(".filters")
+                        ):
+                            all_caps.add(cap)
                 except Exception:
                     pass
         if not all_channels:
@@ -251,7 +265,10 @@ async def lifespan(application: FastAPI):
             "notes.search", "notes.detail", "comments.search",
             "places.search", "places.detail", "reviews.search",
             "dianping.search", "dianping.detail", "dianping.reviews",
-            "ctrip_hotel_search", "ctrip_flight_search", "ctrip_train_search", "ctrip_bus_search",
+            "ctrip_hotel_search", "ctrip_hotel_detail", "ctrip_hotel_reviews",
+            "ctrip_flight_search", "ctrip_train_search", "ctrip_bus_search",
+            "ctrip_ground_transport_options", "ctrip_location_search",
+            "geo.resolve_location", "geo.search_around", "geo.route_plan", "geo.distance_matrix", "geo.weather", "geo.time_check",
         }
         policy = AgentToolPolicy(
             enabled=True,
@@ -329,6 +346,70 @@ async def lifespan(application: FastAPI):
         await reliable_runtime.event_bus.ensure_available()
         logger.info("EventBus backend: RedisEventBusAdapter (reliable runtime)")
 
+    from food_agent.contracts import (
+        AgentToolExecutionContext,
+        PlatformChannel,
+        resolve_edge_capability_spec,
+        set_edge_mcp_runtime,
+    )
+    from food_agent.services.edge_mcp import EdgeMcpRuntime
+    from food_agent.services.shared_knowledge_store import get_shared_knowledge_store
+
+    async def _api_cloud_fallback_executor(
+        capability_id: str,
+        schema_version: str,
+        args: dict[str, object],
+        meta: dict[str, object],
+    ) -> dict[str, object]:
+        del schema_version, meta
+        spec = resolve_edge_capability_spec(edge_capability_id=capability_id)
+        if spec is None:
+            return {"_result_status": "error", "error_code": "UNKNOWN_FALLBACK_CAPABILITY"}
+        plat = PlatformChannel(spec.platform)
+        mcp_sess = dynamic_research_session()
+        try:
+            await mcp_sess.open(
+                AgentToolExecutionContext(
+                    tenant_ref="default",
+                    platforms=(plat,),
+                    account_refs={plat.value: "default"},
+                )
+            )
+            call_res = await mcp_sess.call(plat, spec.planner_capability, args)
+            if not call_res.success:
+                return {
+                    "_result_status": "error",
+                    "error_code": call_res.error_code or "CLOUD_MCP_FAILED",
+                    "message": call_res.error_message,
+                }
+            if isinstance(call_res.data, dict):
+                return dict(call_res.data)
+            return {"items": call_res.data if isinstance(call_res.data, list) else []}
+        finally:
+            await mcp_sess.close()
+
+    edge_runtime: EdgeMcpRuntime | None = None
+    pg_pool = await storage.ensure_active_pool()
+    if pg_pool is not None:
+        edge_runtime = EdgeMcpRuntime(
+            pg_pool,
+            event_bus_getter=get_event_bus,
+            reliable_event_bus=getattr(application.state, "reliable_event_bus", None),
+            redis_url=settings.resolved_redis_url(),
+            cloud_fallback_executor=_api_cloud_fallback_executor,
+            expired_shared_cleanup_fn=get_shared_knowledge_store().purge_expired_shared_records,
+        )
+        application.state.edge_mcp_runtime = edge_runtime
+        set_edge_mcp_runtime(edge_runtime)
+        if "PYTEST_CURRENT_TEST" not in os.environ:
+            edge_runtime.start_background_loops(interval_seconds=1.0)
+        logger.info(
+            "EdgeMcpRuntime ready (dual-credential + state machine + dual-bus relay + waiter + fallback worker)"
+        )
+    else:
+        application.state.edge_mcp_runtime = None
+        set_edge_mcp_runtime(None)
+
     # Periodic background refresh for account service registry descriptors
     async def _periodic_registry_refresh() -> None:
         while True:
@@ -388,6 +469,9 @@ async def lifespan(application: FastAPI):
                         await asyncio.wait_for(result, timeout=timeout_seconds or 0.001)
                 except Exception as exc:
                     logger.warning("Evaluation gateway shutdown degraded: {}", type(exc).__name__)
+        if edge_runtime is not None:
+            await edge_runtime.stop_background_loops()
+            set_edge_mcp_runtime(None)
         if storage._initialized:
             await storage.close()
         await session_manager.close()
@@ -431,6 +515,8 @@ app.add_middleware(
 )
 
 app.include_router(search_router)
+app.include_router(devices_router)
+app.include_router(internal_edge_router)
 app.include_router(chat_router)
 app.include_router(favorites_router)
 app.include_router(user_router)

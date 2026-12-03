@@ -12,12 +12,14 @@ export async function startSearch(
   sessionId?: string,
   model?: string,
   history?: Array<{ role: string; content: string }>,
+  pinnedShops?: any[],
 ): Promise<SearchStartResponse> {
   return apiPost('/v1/search/', {
     query,
     sessionId,
     model,
     history,
+    ...(Array.isArray(pinnedShops) ? { pinnedShops } : {}),
     // Comment evidence is always primary; the profile source is a secondary
     // enrichment pass for the same research turn.
     platforms: ['xhs_pc', 'dianping'],
